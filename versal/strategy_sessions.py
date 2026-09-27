@@ -219,7 +219,7 @@ class StrategySession:
             try:
                 result = self._advance(runtime)
             except TimeoutError:
-                result = StrategyResult(self.strategy.name, 0.0, 1, skip_reason="support search reached its time limit")
+                result = StrategyResult(self.strategy.name, 0.0, 0, preparation_steps=1, skip_reason="support search reached its time limit")
         self.generations += result.generations_used
         return result
 
@@ -245,6 +245,7 @@ class DirectSession(StrategySession):
         self.resource_metrics: dict[str, float] = {}
         self.field_template: dict[str, Any] | None = None
         self.checked = False
+        self.work: dict[str, Any] | None = self.saved.get("work")
         protected = self.saved.get("protected")
         self.protected = Assessed(genome_from_dict(protected["genome"]), dict(protected["metrics"]), float(protected["fitness"]), None) if protected is not None else None
 
@@ -274,7 +275,6 @@ class DirectSession(StrategySession):
         return seeds
 
     def _initialize(self, runtime: StrategyRuntime) -> None:
-        evolver = self.strategy.evolver
         self.adapter = self._adapter(runtime)
         saved_state = self.saved.get("population")
         if saved_state is not None:
@@ -297,18 +297,93 @@ class DirectSession(StrategySession):
                 novelty_archive=[tuple(row) for row in self.saved.get("novelty_archive", [])],
             )
             return
-        original_init = evolver.init_op
-        # Recurrent inputs represent features per time step, not cells across the whole sequence.
-        # Match DirectStrategy.__call__: spatial coordinates apply only to non-temporal adapters.
+        self.state = EvolverState([], InnovationTracker.from_genomes([]), self.rng)
+        if self.work is None:
+            self.work = {"phase": "initialize", "genomes": [], "assessed": [], "cursor": 0, "initial": True}
+
+    def _initial_genome(self) -> Genome:
+        evolver = self.strategy.evolver
+        genome = evolver.init_op(self.adapter.n_inputs, self.adapter.n_outputs, rng=self.rng)
         grid = None if isinstance(self.adapter, TemporalTaskAdapter) else getattr(self.strategy, "_grid_shape", lambda _task: None)(self.task)
         if grid is not None:
             from versal.evolution.init import stamp_input_coordinates
 
-            evolver.init_op = lambda n_inputs, n_outputs, *, rng: stamp_input_coordinates(original_init(n_inputs, n_outputs, rng=rng), grid)
-        try:
-            self.state = evolver.seed_state(self.adapter, self.rng, seeded_front=lambda tracker: self._seeds(runtime, tracker))
-        finally:
-            evolver.init_op = original_init
+            genome = stamp_input_coordinates(genome, grid)
+        return genome
+
+    @staticmethod
+    def _pack_assessed(item: Assessed) -> dict[str, Any]:
+        return {"genome": genome_to_dict(item.genome), "metrics": item.metrics, "fitness": item.fitness, "descriptor": item.descriptor}
+
+    @staticmethod
+    def _unpack_assessed(item: dict[str, Any]) -> Assessed:
+        return Assessed(
+            genome_from_dict(item["genome"]),
+            dict(item["metrics"]),
+            float(item["fitness"]),
+            None,
+            descriptor=tuple(item["descriptor"]) if item.get("descriptor") is not None else None,
+        )
+
+    def _advance_work(self, runtime: StrategyRuntime) -> bool:
+        """
+        Resume at candidate boundaries; selection sees only complete populations.
+        """
+        assert self.state is not None and self.work is not None
+        work, evolver = self.work, self.strategy.evolver
+        if work["phase"] == "initialize":
+            for _ in range(evolver.assessment_batch_size):
+                if len(work["genomes"]) >= evolver.pop_size or runtime.should_stop() or runtime.should_shutdown():
+                    break
+                work["genomes"].append(genome_to_dict(self._initial_genome()))
+            if len(work["genomes"]) < evolver.pop_size:
+                return False
+            genomes = [genome_from_dict(row) for row in work["genomes"]]
+            self.state.innovations = InnovationTracker.from_genomes(genomes)
+            for index, genome in enumerate(self._seeds(runtime, self.state.innovations)[: evolver.pop_size]):
+                genomes[index] = genome
+            if evolver.topology_tabu is not None:
+                genomes = genomes[:1] + [genome for genome in genomes[1:] if evolver.topology_tabu.reserve("module", genome_to_dict(genome))]
+            work.update(phase="assess", genomes=[genome_to_dict(genome) for genome in genomes])
+        if runtime.should_stop() or runtime.should_shutdown():
+            return False
+        start = work["cursor"]
+        genomes = [genome_from_dict(row) for row in work["genomes"][start : start + evolver.assessment_batch_size]]
+        if genomes:
+            # A timed-out candidate is retried from its pre-training state, while all
+            # fully assessed predecessors remain durable. No partial optimizer step is selected.
+            assessed = evolver.assess_many(genomes, self.adapter, self.state)
+            for item in assessed:
+                if any(key.startswith("deadline_") for key in item.metrics):
+                    break
+                if evolver.novelty is not None and item.module is not None:
+                    from versal.evolution.novelty import compute_descriptor, probe_tensor
+
+                    probe = probe_tensor(self.adapter.encoded, evolver.novelty.probe_rows)
+                    if probe is not None:
+                        item.descriptor = compute_descriptor(item.module, probe)
+                work["assessed"].append(self._pack_assessed(item))
+                work["cursor"] += 1
+        if work["cursor"] < len(work["genomes"]) or runtime.should_stop() or runtime.should_shutdown():
+            return False
+        assessed = [self._unpack_assessed(row) for row in work["assessed"]]
+        if work["initial"]:
+            population = assessed
+        else:
+            slots = [self._unpack_assessed(row) if row is not None else None for row in work["slots"]]
+            for index, item in zip(work["child_slots"], assessed):
+                slots[index] = item
+            population = [item for item in slots if item is not None]
+            self.state.generation += 1
+        evolver._apply_novelty(population, self.state, self.adapter)
+        self.state.population = population
+        self.state.best = max(population, key=lambda item: item.fitness)
+        if evolver.topology_tabu is not None:
+            for item in assessed:
+                evolver.topology_tabu.observe_evaluated("module", genome_to_dict(item.genome))
+            evolver.topology_tabu.commit()
+        self.work = None
+        return True
 
     def _verified(self, runtime: StrategyRuntime) -> StrategyResult:
         assert self.state is not None
@@ -363,12 +438,29 @@ class DirectSession(StrategySession):
                 self._initialize(runtime)
             assert self.state is not None
             self._pin()
-            if self.generations:
+            if self.generations and self.work is None:
                 seeds = self._seeds(runtime, self.state.innovations)
                 if seeds:
                     imported = evolver.assess_many(seeds[:2], self.adapter, self.state)
                     self.state.population = sorted([*self.state.population, *imported], key=lambda item: assessed_order(item, runtime), reverse=True)[: evolver.pop_size]
-                evolver.advance(self.state, self.adapter)
+                slots, children, indices = evolver.prepare_generation(self.state.population, self.state)
+                self.work = {
+                    "phase": "assess",
+                    "genomes": [genome_to_dict(genome) for genome in children],
+                    "cursor": 0,
+                    "assessed": [],
+                    "initial": False,
+                    "slots": [self._pack_assessed(item) if item is not None else None for item in slots],
+                    "child_slots": indices,
+                }
+            if self.work is not None and not self._advance_work(runtime):
+                rows = self.work.get("assessed", [])
+                if rows:
+                    best = max((self._unpack_assessed(row) for row in rows), key=lambda item: assessed_order(item, runtime))
+                    return StrategyResult(
+                        self.strategy.name, runtime.metric_of(best), 0, preparation_steps=1, champion_genome=best.genome.clone(), champion_metrics=dict(best.metrics)
+                    )
+                return StrategyResult(self.strategy.name, 0.0, 0, preparation_steps=1)
             if runtime.on_generation is not None:
                 best = max(self.state.population, key=lambda item: assessed_order(item, runtime))
                 runtime.on_generation(self.role, self.generations, best, sum(item.fitness for item in self.state.population) / len(self.state.population))
@@ -382,6 +474,7 @@ class DirectSession(StrategySession):
 
     def state_dict(self) -> dict[str, Any]:
         data = super().state_dict()
+        data["work"] = self.work
         data["seed_genomes"] = [genome_to_dict(genome) for genome in self.seed_genomes]
         data["protected"] = (
             {"genome": genome_to_dict(self.protected.genome), "metrics": self.protected.metrics, "fitness": self.protected.fitness} if self.protected is not None else None
@@ -405,18 +498,8 @@ class SpatialSession(DirectSession):
     Interleave ordinary evolutionary generations of compact tensor graph recipes.
     """
 
-    def _initialize(self, runtime: StrategyRuntime) -> None:
-        from functools import partial
-
-        from versal.spatial import SpatialContract
-
-        evolver = self.strategy.evolver
-        original = evolver.init_op
-        evolver.init_op = partial(original, contract=SpatialContract.from_task(self.task))
-        try:
-            super()._initialize(runtime)
-        finally:
-            evolver.init_op = original
+    def _initial_genome(self) -> Genome:
+        return self.strategy.evolver.init_op(self.adapter.n_inputs, self.adapter.n_outputs, rng=self.rng, contract=self.adapter.contract)
 
     def _seeds(self, runtime: StrategyRuntime, tracker: InnovationTracker) -> list[Genome]:
         from versal.evolution.spatial_ops import embed_entry, restamp_spatial, spatial_minimal
@@ -425,7 +508,7 @@ class SpatialSession(DirectSession):
         seeds = []
         contract = self.adapter.contract
         keys = list(self.pending)
-        if self.state is None and self.saved.get("population") is None:
+        if (self.state is None and self.saved.get("population") is None) or (self.work is not None and self.work.get("initial", False)):
             # A new task may bind a learned recipe at another size. It must enter
             # the population and pass this task's gates before becoming a solution.
             keys.extend(entry.key for entry in runtime.library.query_spatial(contract, limit=self.strategy.evolver.pop_size))
@@ -541,6 +624,9 @@ class CompositionSession(StrategySession):
         self.seed_comps = [comp_from_dict(payload) for payload in self.saved.get("seed_comps", [])]
         self.resource_metrics: dict[str, float] = {}
         self.checked = False
+        self.work: dict[str, Any] | None = self.saved.get("work")
+        if self.saved.get("population") and all("metrics" in row for row in self.saved["population"]):
+            self.population = [self._unpack_assessed(row) for row in self.saved["population"]]
         self.innovations = InnovationTracker.from_dict(self.saved["innovations"]) if self.saved.get("innovations") else None
         protected = self.saved.get("protected")
         self.protected = AssessedComposition(comp_from_dict(protected["comp"]), dict(protected["metrics"]), float(protected["fitness"]), None) if protected is not None else None
@@ -610,6 +696,110 @@ class CompositionSession(StrategySession):
         self.pending = []
         return seeds
 
+    @staticmethod
+    def _pack_assessed(item: AssessedComposition, state: Any = None) -> dict[str, Any]:
+        writebacks = dict(item.live_writebacks or {})
+        if item.net is not None and state is not None:
+            for ref, inner in item.net.inner_modules.items():
+                if ref.startswith("live:"):
+                    genome = state.species_champions.get(int(ref.removeprefix("live:")))
+                    if genome is not None:
+                        writebacks[ref] = _writeback(genome, inner)
+        return {
+            "comp": comp_to_dict(item.comp),
+            "metrics": dict(item.metrics),
+            "fitness": item.fitness,
+            "live_writebacks": {ref: genome_to_dict(genome) for ref, genome in writebacks.items()},
+        }
+
+    @staticmethod
+    def _unpack_assessed(row: dict[str, Any]) -> AssessedComposition:
+        return AssessedComposition(
+            comp_from_dict(row["comp"]),
+            dict(row["metrics"]),
+            float(row["fitness"]),
+            None,
+            live_writebacks={ref: genome_from_dict(genome) for ref, genome in row.get("live_writebacks", {}).items()},
+        )
+
+    def _queue(self, phase: str, genes: list[CompositionGenome], train: bool | list[bool]) -> None:
+        assert self.work is not None
+        self.work.update(phase=phase, queue=[comp_to_dict(comp) for comp in genes], cursor=0, assessed=[], train=train if isinstance(train, list) else [train] * len(genes))
+
+    def _advance_work(self, runtime: StrategyRuntime) -> tuple[bool, Any]:
+        """
+        Keep a private live-module snapshot while a composition generation is in flight.
+        """
+        loop, state = runtime.loop, runtime.state
+        if self.work is None:
+            if self.generations and loop.advance_every > 0 and self.generations % loop.advance_every == 0:
+                loop.advance_modules(state)
+            self.work = {"phase": "initialize", "genes": [], "champions": {str(key): genome_to_dict(genome) for key, genome in state.species_champions.items()}}
+            if self.population:
+                self._queue("refresh", [loop._repair_refs(item.comp, state) for item in self.population], False)
+            else:
+                stored = self.saved.get("population")
+                self.work["genes"] = [row["comp"] for row in stored] if stored else [comp_to_dict(comp) for comp in self._seeds(runtime)]
+                self.work["initial_train"] = not bool(stored)
+        work = self.work
+        local = copy.copy(state)
+        local.species_champions = {int(key): genome_from_dict(genome) for key, genome in work["champions"].items()}
+        if work["phase"] == "initialize":
+            for _ in range(loop.evolver.assessment_batch_size):
+                if len(work["genes"]) >= loop.comp_pop_size or runtime.should_stop() or runtime.should_shutdown():
+                    break
+                comp = minimal_composition(
+                    self.spec.input_specs,
+                    self.spec.output_ref,
+                    self.spec.output_width,
+                    state.comp_innovations,
+                    self.rng,
+                    glue_scale=loop.glue_scale,
+                    glue_rank=loop.glue_rank,
+                    glue_rank_threshold=loop.glue_rank_threshold,
+                    glue_storage=loop.glue_storage,
+                )
+                work["genes"].append(comp_to_dict(comp))
+            if len(work["genes"]) < loop.comp_pop_size:
+                return False, local
+            genes = [loop._repair_refs(comp_from_dict(row), local) for row in work.pop("genes")[: loop.comp_pop_size]]
+            if loop.topology_tabu is not None:
+                genes = genes[:1] + [comp for comp in genes[1:] if loop.topology_tabu.reserve("composition", comp_to_dict(comp))]
+            self._queue("initial", genes, work.pop("initial_train"))
+        for _ in range(loop.evolver.assessment_batch_size):
+            if work["cursor"] >= len(work["queue"]) or runtime.should_stop() or runtime.should_shutdown():
+                break
+            index = work["cursor"]
+            item = loop.assess_composition(comp_from_dict(work["queue"][index]), self.spec, local, train=work["train"][index])
+            if runtime.should_stop() or runtime.should_shutdown():
+                return False, local
+            work["assessed"].append(self._pack_assessed(item, local))
+            if loop.topology_tabu is not None:
+                loop.topology_tabu.observe_evaluated("composition", comp_to_dict(item.comp))
+            work["cursor"] += 1
+        if work["cursor"] < len(work["queue"]) or runtime.should_stop() or runtime.should_shutdown():
+            return False, local
+        assessed = [self._unpack_assessed(row) for row in work["assessed"]]
+        phase = work["phase"]
+        if phase in {"initial", "offspring"}:
+            if phase == "offspring":
+                count = work["elite_count"]
+                assessed = assessed[:count] + [self._unpack_assessed(row) for row in work["carried"]] + assessed[count:]
+            self.population = assessed
+            return True, local
+        if phase == "refresh":
+            self.population = assessed
+            self._queue("imports", self._seeds(runtime)[:2], True)
+            return False, local
+        self.population = sorted([*self.population, *assessed], key=lambda item: assessed_order(item, runtime), reverse=True)[: loop.comp_pop_size]
+        elite_items, elites, carried, children = loop.prepare_compositions(self.population, local)
+        if loop.topology_tabu is not None:
+            carried = [*elite_items, *carried]
+            elites = []
+        work.update(carried=[self._pack_assessed(item, local) for item in carried], elite_count=len(elites))
+        self._queue("offspring", [*elites, *children], [False] * len(elites) + [True] * len(children))
+        return False, local
+
     def _advance(self, runtime: StrategyRuntime) -> StrategyResult:
         loop, state = runtime.loop, runtime.state
         evaluations, steps = loop.work_evaluations, loop.work_optimizer_steps
@@ -619,45 +809,23 @@ class CompositionSession(StrategySession):
         loop.topology_tabu = runtime.topology_tabu if self.refining else None
         state.topology_exhausted = False
         try:
-            if not self.population:
-                stored = self.saved.get("population")
-                genes = [comp_from_dict(row["comp"]) for row in stored] if stored else self._seeds(runtime)
-                while len(genes) < loop.comp_pop_size:
-                    genes.append(
-                        minimal_composition(
-                            self.spec.input_specs,
-                            self.spec.output_ref,
-                            self.spec.output_width,
-                            state.comp_innovations,
-                            self.rng,
-                            glue_scale=loop.glue_scale,
-                            glue_rank=loop.glue_rank,
-                            glue_rank_threshold=loop.glue_rank_threshold,
-                            glue_storage=loop.glue_storage,
-                        )
-                    )
-                self.population = loop._assess_all([loop._repair_refs(comp, state) for comp in genes[: loop.comp_pop_size]], self.spec, state, train=not bool(stored))
             self._pin(runtime)
-            if self.generations:
-                if loop.advance_every > 0 and self.generations % loop.advance_every == 0:
-                    loop.advance_modules(state)
-                # Other sessions can change shared modules between quanta. Never select parents
-                # using fitness measured against an earlier set of live weights.
-                genes = [loop._repair_refs(item.comp, state) for item in self.population]
-                self.population = loop._assess_all(genes, self.spec, state, train=False)
-                seeds = self._seeds(runtime)[:2]
-                if seeds:
-                    imported = loop._assess_all(seeds, self.spec, state, train=True)
-                    self.population = sorted([*self.population, *imported], key=lambda item: assessed_order(item, runtime), reverse=True)[: loop.comp_pop_size]
-                self.population = loop._reproduce_comps(self.population, self.spec, state)
+            complete, local = self._advance_work(runtime)
+            if not complete:
+                return StrategyResult("composition", 0.0, 0, preparation_steps=1)
             best = max([*self.population, *([self.protected] if self.refining and self.protected is not None else [])], key=lambda item: assessed_order(item, runtime))
-            loop._restore_champion_net(best, self.spec, state)
-            frozen = freeze_composition(best, runtime, self.task)
+            loop._restore_champion_net(best, self.spec, local)
+            frozen = freeze_composition(best, replace(runtime, state=local), self.task)
             verified = loop.assess_composition(frozen.comp, self.spec, state, train=False)
             if runtime.accepted(verified) and (self.protected is None or assessed_order(verified, runtime) > assessed_order(self.protected, runtime)):
                 self.protected = AssessedComposition(verified.comp.clone(), dict(verified.metrics), verified.fitness, None)
             loop._attribute(self.population, state)
+            for item in self.population:
+                item.net = None
             loop._module_writeback(self.population, state)
+            if loop.topology_tabu is not None:
+                loop.topology_tabu.commit()
+            self.work = None
             self._pin(runtime)
             state.generation += 1
             if runtime.on_generation is not None:
@@ -679,6 +847,7 @@ class CompositionSession(StrategySession):
 
     def state_dict(self) -> dict[str, Any]:
         data = super().state_dict()
+        data["work"] = self.work
         data["seed_comps"] = [comp_to_dict(comp) for comp in self.seed_comps]
         data["innovations"] = self.innovations.to_dict() if self.innovations is not None else None
         data["protected"] = (
@@ -686,7 +855,7 @@ class CompositionSession(StrategySession):
         )
         if not self.population:
             return {**self.saved, **data}
-        data["population"] = [{"comp": comp_to_dict(item.comp)} for item in self.population]
+        data["population"] = [self._pack_assessed(item) for item in self.population]
         return data
 
 

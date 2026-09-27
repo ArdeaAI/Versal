@@ -4,7 +4,7 @@ Bounded preparation preserves the original grammar and survives interruptions.
 
 import copy
 import json
-from typing import Any
+from typing import Any, cast
 
 from tests.test_grammar import _independent_gadget_library
 from versal.grammar import _canonical_mapping, _ports_for_occurrence, induce_grammar
@@ -137,3 +137,43 @@ def test_catalog_token_tracks_lineage_but_not_usage(tmp_path):
     assert catalog_token(library) == before
     library._index[key]["search_lineage"] = "new-evidence-owner"
     assert catalog_token(library) != before
+
+
+def test_occurrence_cursor_skips_isolated_roots_without_spending_one_step_each(tmp_path):
+    from versal.evolution.genome import ConnectionGene, Genome, NodeGene, NodeKind, genome_to_dict
+    from versal.library import MODULE, LibraryEntry
+
+    nodes = {i: NodeGene(i, NodeKind.INPUT, "identity") for i in range(4096)}
+    nodes[4096] = NodeGene(4096, NodeKind.OUTPUT, "identity")
+    genome = Genome(nodes, [ConnectionGene(4095, 4096, 1.0, True, 0)])
+    entry = LibraryEntry("sparse", MODULE, 1, {"inputs": [{"signature": "ANY", "width": 4096}], "output": {"signature": "ANY", "width": 1}}, genome_to_dict(genome), True, {})
+    cursor = OccurrenceCursor(entry, (2,), 50, "root")
+    turns, found = 0, []
+    while not cursor.done:
+        item = cursor.step()
+        if item is not None:
+            found.append(item)
+        turns += 1
+    assert len(found) == 1
+    assert turns < 20
+
+
+def test_completed_grammar_remains_usable_while_new_evidence_is_preparing(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from versal.grammar import save_grammar
+    from versal.grammar_work import catalog_token
+    from versal.strategy_grammar import GrammarStrategy
+
+    library, _, _, _ = _independent_gadget_library(tmp_path)
+    params: dict[str, Any] = dict(module_sizes=(4,), composition_sizes=(), per_entry_cap=50, min_lineage_support=2)
+    grammar = induce_grammar(library, **params)
+    save_grammar(grammar, library)
+    library._write_json(library.root / "grammar" / "catalog.json", {"token": "older-catalog", "params": params})
+    strategy = GrammarStrategy(direct=cast(Any, None), **params)
+    monkeypatch.setattr(GrammarPreparation, "advance", lambda self, **kwargs: False)
+    runtime = SimpleNamespace(library=library, should_stop=lambda: False, should_shutdown=lambda: False)
+    assert strategy.prepare(cast(Any, runtime))
+    assert strategy._grammar.to_dict() == grammar.to_dict()
+    assert strategy._completed_token != catalog_token(library)
+    assert strategy._preparation is not None

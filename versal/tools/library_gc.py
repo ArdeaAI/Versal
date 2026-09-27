@@ -28,7 +28,9 @@ def checkpoint_macro_refs(checkpoint_path: Path) -> set[str]:
     species champions). These are the only checkpoint contents that resolve against the library on
     resume; absorbed_keys is a dedup guard and attempts are informational."""
     try:
-        loop_state = json.loads(checkpoint_path.read_text()).get("loop_state", {})
+        from versal.compact_state import read_document
+
+        loop_state = read_document(checkpoint_path).get("loop_state", {})
     except (OSError, json.JSONDecodeError):
         return set()
     refs: set[str] = set()

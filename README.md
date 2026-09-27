@@ -42,8 +42,8 @@ For each scheduled task, Versal:
 2. Tests structurally compatible library entries, checking the protected winner for this exact support task first. A successful hit resumes its populations for bounded, non-regressing refinement.
 3. For a miss, optionally decomposes an oversized task before flat search when no enabled native
    representation can handle it safely.
-4. Interleaves eligible `routed`, `grammar`, `spatial`, `direct`, and `composition` processes using the configured budget shares. A turn advances one population generation, one router training slice, one distillation attempt, or a bounded grammar preparation slice. Preparation uses scheduling credit without reporting a generation.
-5. Validates provisional support winners by refitting them on reduced support folds. A complete, consistent, unmasked Boolean input domain instead receives exhaustive support verification: withholding one truth-table row would ask a different learning question. The real query split remains inaccessible to search and admission.
+4. Interleaves eligible `routed`, `grammar`, `spatial`, `direct`, and `composition` processes using the configured budget shares. A turn advances a bounded candidate initialization or assessment batch, one router training slice, one distillation attempt, or grammar preparation. Selection still operates on complete populations. Partial work uses scheduling credit without reporting a completed generation and survives exact revisits.
+5. Validates provisional support winners by refitting them on up to five deterministic support folds covering every support example, then pooling their held-out predictions under the contract scorer. Fold-local copies reset nested dependencies that have seen the omitted examples or have unknown training provenance. A complete, consistent, unmasked Boolean input domain instead receives exhaustive support verification: withholding one truth-table row would ask a different learning question. The real query split remains inaccessible to search and admission.
 6. If search does not produce an accepted parent, optionally decomposes the task and recursively
    solves the resulting parts.
 7. Evaluates support-selected report candidates on held-out query data only after their support
@@ -108,6 +108,7 @@ The checked-in profiles inherit the canary method and override explicit scale or
 |---|---|---:|
 | `smoke.toml` | Fast end-to-end health check | 1 task/rung, 18 attempts |
 | `canary.toml` | Complete local method | 2 tasks/rung, 36 attempts |
+| `review_hour.toml` | User-run review with a cooperative one-hour invocation budget | 2 tasks/rung, up to 36 attempts |
 | `brute.toml` | Repeated deep search on one editable rung | Set in the profile |
 | `preflight.toml` | Workstation confidence run | 10 tasks/rung, 180 attempts |
 | `full.toml` | Long adaptive local campaign arm | 10 tasks/rung, 180 attempts/seed |
@@ -120,6 +121,8 @@ The checked-in profiles inherit the canary method and override explicit scale or
 The brute profile is intentionally easy to retarget through `schedule.rungs`. Repeated attempts can
 reuse exact hits, refine stored structures, seed searches from stepping stones, and build deeper
 compositions instead of restarting from an empty search state.
+
+The scoring policy and the next user-run review are described in [REVIEW_RUN.md](REVIEW_RUN.md). Literal accuracy remains in the output; contract quality now controls search and admission. New checkpoints and large library entries use checksummed typed-array sidecars, so archive complete directories rather than JSON files alone. Historical JSON and gzip snapshots remain readable.
 
 ## XOR reproducibility
 

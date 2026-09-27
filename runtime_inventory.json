@@ -9,6 +9,7 @@
     "configs/fullish_light.toml",
     "configs/preflight-lattice.toml",
     "configs/preflight.toml",
+    "configs/review_hour.toml",
     "configs/smoke.toml",
     "configs/xor_repro.toml"
   ],
@@ -19,6 +20,7 @@
     "dataset.n_samples",
     "dataset.source",
     "dataset.support_fraction",
+    "evolution.assessment_batch_size",
     "evolution.composition.catalog_width_tolerance",
     "evolution.composition.crossover.kind",
     "evolution.composition.crossover.rate",
@@ -121,7 +123,7 @@
     "fitness.w_bounded_negative_support_loss",
     "fitness.w_complexity_penalty",
     "fitness.w_hidden_penalty",
-    "fitness.w_support_accuracy",
+    "fitness.w_support_quality",
     "fitness.w_weight_robustness",
     "library.admission",
     "library.gc",
@@ -144,7 +146,7 @@
     "orchestrator.cross_validation.enabled",
     "orchestrator.cross_validation.max_folds",
     "orchestrator.cross_validation.min_folds",
-    "orchestrator.cross_validation.pass_fraction",
+    "orchestrator.cross_validation.policy_version",
     "orchestrator.cross_validation.reserve_fraction",
     "orchestrator.cross_validation.reserve_max_seconds",
     "orchestrator.cross_validation.reserve_min_seconds",
@@ -347,6 +349,13 @@
       "switch_ref",
       "toggle_comp_edge"
     ],
+    "contract_score": [
+      "balanced",
+      "binary",
+      "continuous",
+      "exact",
+      "multilabel"
+    ],
     "crossover": [
       "neat",
       "none",
@@ -388,6 +397,7 @@
       "query_task_exact",
       "support_accuracy",
       "support_gain_over_baseline",
+      "support_quality",
       "support_task_exact",
       "weight_robustness"
     ],
@@ -509,8 +519,18 @@
     },
     {
       "access": "read-write",
+      "condition": "checksummed content history bounds exposure of inherited and inlined weights",
+      "path": "<library_dir>/training_provenance.json"
+    },
+    {
+      "access": "read-write",
       "condition": "library entry load, admission, statistics, and optional run-end GC",
       "path": "<library_dir>/entries/<key>.json"
+    },
+    {
+      "access": "read-write",
+      "condition": "lossless typed-array payloads for new large entries",
+      "path": "<library_dir>/entries/<key>.<digest>.npz"
     },
     {
       "access": "read-write",
@@ -553,9 +573,14 @@
       "path": "<library_dir>/search/index.json"
     },
     {
-      "access": "read-write",
-      "condition": "immutable task population, optimizer, RNG, and topology snapshots",
+      "access": "read",
+      "condition": "legacy immutable population snapshots",
       "path": "<library_dir>/search/<task>-<sha256>.json.gz"
+    },
+    {
+      "access": "read-write",
+      "condition": "typed-array population, partial work, RNG, and topology snapshots",
+      "path": "<library_dir>/search/<task>-<sha256>.npz"
     },
     {
       "access": "read-write",
@@ -638,6 +663,16 @@
       "path": "<run_dir>/checkpoint.json"
     },
     {
+      "access": "read-write",
+      "condition": "lossless rolling checkpoint arrays",
+      "path": "<run_dir>/checkpoint.<digest>.npz"
+    },
+    {
+      "access": "read-write",
+      "condition": "lossless task checkpoint arrays",
+      "path": "<run_dir>/task_<NNNN>/checkpoint.<digest>.npz"
+    },
+    {
       "access": "write",
       "condition": "task admits a library entry",
       "path": "<run_dir>/task_<NNNN>/stats.json"
@@ -672,12 +707,14 @@
     "evolution",
     "experiment_name",
     "experiment_type",
+    "finalization_reserve_seconds",
     "fitness",
     "generations",
     "hyperparameters",
     "library",
     "log_level",
     "machine_env",
+    "max_run_seconds",
     "min_fixed_query_samples",
     "ml_lib",
     "n_samples",

@@ -9,6 +9,7 @@ comparable.
 """
 
 from dataclasses import dataclass
+from typing import Any
 
 import torch
 
@@ -129,9 +130,19 @@ class TemporalTaskAdapter:
     n_outputs: int
     mode: str
     max_inline_depth: int = DEFAULT_MAX_INLINE_DEPTH
+    validation_library: Any = None
 
     def decode(self, genome: Genome) -> SubstrateModule:
-        return decode_recurrent(genome, self.n_inputs, self.n_outputs, self.mode, max_inline_depth=self.max_inline_depth)
+        from versal.library import macro_resolver
+
+        return decode_recurrent(
+            genome,
+            self.n_inputs,
+            self.n_outputs,
+            self.mode,
+            max_inline_depth=self.max_inline_depth,
+            macro_resolver=macro_resolver(self.validation_library) if self.validation_library is not None else None,
+        )
 
     def evaluate(self, module: SubstrateModule) -> dict[str, float]:
         return evaluate(module, self.encoded, self.encoder)
@@ -142,7 +153,15 @@ def temporal_adapter(task: Task, *, max_inline_depth: int = DEFAULT_MAX_INLINE_D
     support_input_field, support_output_field = support_loader(task)
     width = step_features(support_input_field)
     encoder = TemporalEncoder(step_dim=width)
-    encoded = encode_temporal_task(task, encoder)
+    from versal.scoring import with_shapes
+
+    input_shapes = {tuple(source.data.shape) for source, _ in task.support}
+    output_shapes = {tuple(target.data.shape) for _, target in task.support}
+    # A padded sequence has no single last observed time slice. Disable copy baselines
+    # in that case; the support-fitted constant remains well-defined.
+    encoded = with_shapes(
+        encode_temporal_task(task, encoder), next(iter(input_shapes)) if len(input_shapes) == 1 else (), next(iter(output_shapes)) if len(output_shapes) == 1 else ()
+    )
 
     target, _mask, descriptor = encoded.support_target
     if has_time_axis(descriptor):

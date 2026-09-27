@@ -268,6 +268,7 @@ class RoutedNet(nn.Module):
         self.output_head_widths: dict[str, int] = {}
         self.last_aux_loss: torch.Tensor = torch.zeros(())
         self.last_gate_stats: dict[str, float] = {}
+        self.last_vertex_names: list[str] = []
         self.last_selections: list[torch.Tensor] = []  # per step: [batch, k] selected vertex positions
         self.last_probs: list[torch.Tensor] = []  # per step: [batch, k] gate probs (each row sums to 1)
         self.last_trace: torch.Tensor | None = None  # [batch, steps_run, out_width] when collected
@@ -410,6 +411,7 @@ class RoutedNet(nn.Module):
         halt_weights: list[torch.Tensor] = []
         survival = torch.ones(x.shape[0], 1, dtype=x.dtype)
         live_names = [name for name in self._vertex_order if name not in self._retired]
+        self.last_vertex_names = list(live_names)
         previous_selection: torch.Tensor | None = None
         for step in range(self.max_steps):
             if live_names:
@@ -721,7 +723,7 @@ class RouterService:
         net = self.net
         if not net.last_selections:
             return dict(self.last_lifecycle_metrics)
-        live_names = [name for name in net._vertex_order if name not in net._retired]
+        live_names = list(net.last_vertex_names)
         if not live_names:
             return dict(self.last_lifecycle_metrics)
         expired_edges = 0

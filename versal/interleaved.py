@@ -139,6 +139,9 @@ class InterleavedSearch:
         if orchestration:
             orchestration.pop("library_dir", None)
             orchestration.pop("tasks", None)
+        from versal.scoring import POLICY_VERSIONS
+
+        contract["policy_versions"] = POLICY_VERSIONS
         contract["seed"] = self.seed
         self.config_identity = hashlib.sha256(json.dumps(contract, sort_keys=True, default=str).encode()).hexdigest()
         self.index: dict[str, dict[str, Any]] = {}
@@ -170,15 +173,24 @@ class InterleavedSearch:
         record = self.index.get(identity)
         if record is None:
             return TaskSearchState()
+        from versal.compact_state import file_digest, read_archive
+
+        if record.get("storage_version") == 1:
+            path = self.root / record["file"]
+            if file_digest(path) != record["sha256"]:
+                raise ValueError("search population snapshot checksum mismatch")
+            return TaskSearchState(**read_archive(path))
         raw = gzip.decompress((self.root / record["file"]).read_bytes())
         if hashlib.sha256(raw).hexdigest() != record["sha256"]:
             raise ValueError("search population snapshot checksum mismatch")
         return TaskSearchState(**json.loads(raw))
 
     def _save(self, identity: str, state: TaskSearchState) -> None:
-        from dataclasses import asdict
+        from dataclasses import fields
 
-        data = asdict(state)
+        from versal.compact_state import file_digest, write_archive
+
+        data = {field.name: getattr(state, field.name) for field in fields(state)}
         references: set[str] = set()
 
         def visit(value: Any) -> None:
@@ -201,16 +213,18 @@ class InterleavedSearch:
                     visit(item)
 
         visit(data)
-        raw = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
-        digest = hashlib.sha256(raw).hexdigest()
-        filename = f"{identity[:16]}-{digest}.json.gz"
         self.root.mkdir(parents=True, exist_ok=True)
+        temporary = self.root / f"{identity[:16]}.tmp"
+        write_archive(temporary, data)
+        digest = file_digest(temporary)
+        filename = f"{identity[:16]}-{digest}.npz"
         destination = self.root / filename
-        if not destination.exists():
-            temporary = destination.with_suffix(".tmp")
-            temporary.write_bytes(gzip.compress(raw, mtime=0))
+        if destination.exists():
+            temporary.unlink()
+        else:
             temporary.replace(destination)
         self.index[identity] = {
+            "storage_version": 1,
             "file": filename,
             "sha256": digest,
             "incumbent": state.incumbent["key"] if state.incumbent else None,
@@ -380,7 +394,10 @@ class InterleavedSearch:
             refine_limit = owner._effective_refine_budget(owner.library.load(incumbent.candidate_id)) if depth <= owner.refine_depth_max else 0
         remaining = refine_limit if started_with_incumbent else budget
         used, refined = 0, 0
-        best_report: StrategyResult | None = None
+        saved_candidates = [self.from_record(record) for record in state.frontier.values()]
+        best_report: StrategyResult | None = max(saved_candidates, key=owner._report_candidate_value, default=None)
+        if best_report is not None:
+            owner._consider_parent_report_result(best_report, depth=depth)
         work = {name: {"generations": 0.0, "evaluations": 0.0, "optimizer_steps": 0.0, "seconds": 0.0, "preparation_steps": 0.0, "preparation_seconds": 0.0} for name in sessions}
         tabu = ExecutableTabuSession(
             SnapshotTabuStore(state.tabu),
@@ -429,10 +446,15 @@ class InterleavedSearch:
             if stages is not None:
                 stages[selected] = round(stages.get(selected, 0.0) + elapsed, 3)
             if outcome.preparation_steps:
+                owner._consider_parent_report_result(outcome, depth=depth)
+                if outcome.has_report_candidate and (best_report is None or owner._report_candidate_value(outcome) > owner._report_candidate_value(best_report)):
+                    best_report = outcome
                 remaining -= outcome.preparation_steps
+                work[selected]["evaluations"] += session.evaluations - evaluations
+                work[selected]["optimizer_steps"] += session.optimizer_steps - steps
                 work[selected]["preparation_steps"] += outcome.preparation_steps
                 work[selected]["preparation_seconds"] += elapsed
-                owner.display.stage_result(selected, "continue", "preparing learned structures", seconds=elapsed, depth=depth)
+                owner.display.stage_result(selected, "continue", "preparing candidates", seconds=elapsed, depth=depth)
                 continue
             outcome = owner._cross_validate_result(outcome, task)
             owner._consider_parent_report_result(outcome, depth=depth)
@@ -507,7 +529,7 @@ class InterleavedSearch:
                 or (
                     "generation completed"
                     if work[name]["generations"]
-                    else "grammar preparation in progress"
+                    else "candidate preparation or assessment in progress"
                     if work[name]["preparation_steps"]
                     else "stop requested"
                     if runtime.should_shutdown()

@@ -441,8 +441,10 @@ def test_task_boundary_resume_matches_uninterrupted_search(tmp_path):
                 work.pop("seconds")
                 work.pop("preparation_seconds", None)
     assert continuous == resumed
-    first = json.loads((tmp_path / "continuous" / "checkpoint.json").read_text())
-    second = json.loads((tmp_path / "resumed" / "checkpoint.json").read_text())
+    from versal.compact_state import read_document
+
+    first = read_document(tmp_path / "continuous" / "checkpoint.json")
+    second = read_document(tmp_path / "resumed" / "checkpoint.json")
     for key in ("rng", "torch_rng", "loop", "speciation", "search"):
         assert first[key] == second[key], key
 
@@ -508,3 +510,56 @@ def test_composition_innovations_survive_a_fresh_shared_loop(tmp_path, xor_task)
     restored = CompositionSession(strategy, xor_task, spec, seed=7, saved=saved)
     assert restored.innovations is not None
     assert restored.innovations.new_node_id() == saved["innovations"]["next_node_id"]
+
+
+def test_incomplete_initial_population_resumes_without_counting_a_generation(tmp_path, xor_task):
+    orchestrator = _orchestrator(tmp_path, table=_policy(evolve=["direct"], direct={"pop_size": 8, "train": {"kind": "gradient", "steps": 1}}))
+    strategy = dict(orchestrator.strategies)["direct"]
+    runtime = orchestrator._runtime()
+    spec = comp_task_spec(xor_task, include_query=False)
+    continuous = DirectSession(strategy, xor_task, spec, seed=7)
+    first = continuous.advance(runtime)
+    assert first.generations_used == 0 and first.preparation_steps == 1
+    assert continuous.generations == 0
+    second = continuous.advance(runtime)
+    assert second.generations_used == 0
+    assert continuous.work is not None and continuous.work["cursor"] == 4
+    saved = copy.deepcopy(continuous.state_dict())
+    assert continuous.advance(runtime).generations_used == 1
+    restored = DirectSession(strategy, xor_task, spec, seed=7, saved=saved)
+    assert restored.advance(runtime).generations_used == 1
+    assert restored.state_dict() == continuous.state_dict()
+
+
+def test_unsolved_revisit_reports_the_stronger_saved_frontier(tmp_path, monkeypatch, xor_task, solving_genome):
+    class Session(StrategySession):
+        def _advance(self, runtime):
+            score = 0.9 if self.generations == 0 else 0.6
+            return StrategyResult("direct", score, 1, champion_genome=solving_genome.clone(), champion_metrics={"support_accuracy": score})
+
+    monkeypatch.setitem(SESSION_STRATEGY._items, "direct", Session)
+    orchestrator = _orchestrator(tmp_path, table=_policy(evolve=["direct"], budgets={"depth0": 1}, max_depth=0))
+    assert orchestrator.solve(xor_task) is None
+    assert orchestrator.attempts[-1].metric == 0.9
+    assert orchestrator.solve(xor_task) is None
+    assert orchestrator.attempts[-1].metric == 0.9
+
+
+def test_spatial_initialization_retains_compatible_library_warm_starts(tmp_path):
+    from tests.test_spatial_recipe import recipe, task
+    from versal.evolution.genome import genome_to_dict
+    from versal.library import task_io
+    from versal.strategy_sessions import SpatialSession
+
+    value = task()
+    owner = _orchestrator(tmp_path, table=_policy(evolve=["spatial"]))
+    genome = recipe(value)
+    key = owner.library.add(entry_type=MODULE, payload=genome_to_dict(genome), io=task_io(value), provenance={})
+    strategy = dict(owner.strategies)["spatial"]
+    session = SpatialSession(strategy, value, comp_task_spec(value, include_query=False), seed=7)
+    session._initialize(owner._runtime())
+    assert session.state is not None
+    assert key in owner.library.keys()
+    seeds = session._seeds(owner._runtime(), session.state.innovations)
+    assert seeds
+    assert any(len(seed.hidden_ids) == len(genome.hidden_ids) and len(seed.connections) == len(genome.connections) for seed in seeds)

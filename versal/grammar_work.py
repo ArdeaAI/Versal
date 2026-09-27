@@ -52,6 +52,9 @@ class OccurrenceCursor:
             if source != target:
                 self.skeleton[source].add(target)
                 self.skeleton[target].add(source)
+        # Connected motifs of size >= 2 cannot start at an isolated node. Keep
+        # historical root indices so saved cursors remain readable.
+        self.connected_roots = [index for index, node in enumerate(self.nodes) if self.skeleton[node]]
         self.port_types = self._port_index()
         saved = saved or {}
         self.size_index = int(saved.get("size_index", 0))
@@ -100,6 +103,14 @@ class OccurrenceCursor:
             self.root_index, self.count, self.stack = 0, 0, []
             return None
         if not self.stack:
+            if size >= 2:
+                from bisect import bisect_left
+
+                position = bisect_left(self.connected_roots, self.root_index)
+                if position >= len(self.connected_roots):
+                    self.root_index = len(self.nodes)
+                    return None
+                self.root_index = self.connected_roots[position]
             root = self.nodes[self.root_index]
             self.root_index += 1
             extension = sorted(node for node in self.skeleton[root] if self.ranks[node] > self.ranks[root])
@@ -173,7 +184,7 @@ class GrammarPreparation:
             self.state["cursor"] = self.cursor.state_dict()
         return self.state
 
-    def advance(self, *, should_stop: Any, items: int = 128, seconds: float = 0.1) -> bool:
+    def advance(self, *, should_stop: Any, items: int = 100000, seconds: float = 0.1) -> bool:
         end = time.perf_counter() + seconds
         for _ in range(items):
             if should_stop() or time.perf_counter() >= end:

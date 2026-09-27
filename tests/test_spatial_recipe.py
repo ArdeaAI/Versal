@@ -384,3 +384,45 @@ def test_spatial_population_resume_and_growth(tmp_path, xor_task):
     ctx = MutationContext(InnovationTracker.from_genomes([genome]), ["tanh", "sin"], "tanh")
     grown = add_node(genome, ctx, rng=random.Random(1), prob=1)
     assert len(grown.hidden_ids) == len(genome.hidden_ids) + 1
+
+
+def test_example_microbatches_preserve_the_full_support_gradient():
+    small = task((3, 4), (Axis.HEIGHT, Axis.WIDTH))
+    large = task((5, 7), (Axis.HEIGHT, Axis.WIDTH))
+    support = small.support + large.support
+    source, target = support[0]
+    mask = torch.zeros_like(target.data, dtype=torch.bool)
+    mask.flatten()[::3] = True
+    support[0] = (source, replace(target, mask=mask))
+    value = Task(small.meta, support, [])
+    adapter = SpatialTaskAdapter(value)
+    genome = recipe(value)
+    full = adapter.decode(genome)
+    full.microbatch_size = 128
+    micro = adapter.decode(genome)
+    micro.microbatch_size = 1
+    full.training_loss(adapter.encoded).backward()
+    for loss in micro.training_loss_batches(adapter.encoded):
+        loss.backward()
+    for left, right in zip(full.parameters(), micro.parameters()):
+        assert left.grad is not None and right.grad is not None
+        assert torch.allclose(left.grad, right.grad, atol=1e-6, rtol=1e-5)
+
+
+def test_spatial_scalar_cost_matches_explicit_expansion():
+    from versal.evolution.genome import genome_to_dict
+    from versal.library import MODULE, scalar_shell_complexity
+    from versal.spatial import expand_spatial
+
+    genome = recipe(task((3, 4), (Axis.HEIGHT, Axis.WIDTH)))
+    assert scalar_shell_complexity(MODULE, genome_to_dict(genome)) == scalar_shell_complexity(MODULE, genome_to_dict(expand_spatial(genome)))
+
+
+def test_spatial_activation_limit_uses_peak_microbatch_not_all_examples():
+    value = task((3, 4), (Axis.HEIGHT, Axis.WIDTH))
+    value = Task(value.meta, value.support * 40, [])
+    genome = recipe(value)
+    adapter = SpatialTaskAdapter(value, max_activation_cells=100, microbatch_size=8)
+    module = adapter.decode(genome)
+    assert 0 < module.microbatch_size < len(value.support)
+    assert len(list(module.training_loss_batches(adapter.encoded))) > 1

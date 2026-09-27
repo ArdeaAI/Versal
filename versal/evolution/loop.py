@@ -165,16 +165,22 @@ def assess_composition_pure(
     metrics["training_optimizer_steps"] = float(getattr(net, "optimizer_steps", 0))
     stamp_complexity_metrics(comp, metrics, library)
     if library is not None:
-        from versal.library import MODULE, expanded_payload_complexity
+        from versal.library import MODULE, expanded_payload_complexity, payload_parameter_count
 
         live_cost = 0
+        seen_refs = set()
         for node_id in comp.module_ids:
             reference = comp.nodes[node_id].ref
             if not reference.startswith("live:"):
                 continue
             genome = species_champions.get(int(reference.removeprefix("live:")))
             if genome is not None:
-                live_cost += expanded_payload_complexity(MODULE, genome_to_dict(genome), library)
+                payload = genome_to_dict(genome)
+                live_cost += expanded_payload_complexity(MODULE, payload, library)
+                metrics["legacy_expanded_complexity"] += expanded_payload_complexity(MODULE, payload, library, legacy=True)
+                if reference not in seen_refs:
+                    metrics["unique_parameters"] += payload_parameter_count(MODULE, payload, library)
+                    seen_refs.add(reference)
         metrics["expanded_complexity"] += float(live_cost)
     return AssessedComposition(comp=comp, metrics=metrics, fitness=fitness(comp, metrics), net=net)
 
@@ -642,7 +648,12 @@ class HierarchicalLoop:
             self._speciate_only(state)
         return absorbed
 
-    def _reproduce_comps(self, assessed: list[AssessedComposition], spec: CompTaskSpec, state: HierarchicalState) -> list[AssessedComposition]:
+    def prepare_compositions(
+        self, assessed: list[AssessedComposition], state: HierarchicalState
+    ) -> tuple[list[AssessedComposition], list[CompositionGenome], list[AssessedComposition], list[CompositionGenome]]:
+        """
+        Select and breed the usual generation before bounded assessment batches.
+        """
         ordered = sorted(assessed, key=lambda item: item.fitness, reverse=True)
         # Elites keep their genes but are RE-EVALUATED (no gradient, no drift): their live refs
         # resolve against modules that moved since last generation, so cached fitness goes stale.
@@ -688,6 +699,10 @@ class HierarchicalLoop:
         if self.topology_tabu is not None and not children and n_offspring > 0:
             state.topology_exhausted = True
             self.topology_tabu.exhausted = True
+        return elite_items, elites, carried, children
+
+    def _reproduce_comps(self, assessed: list[AssessedComposition], spec: CompTaskSpec, state: HierarchicalState) -> list[AssessedComposition]:
+        elite_items, elites, carried, children = self.prepare_compositions(assessed, state)
         assessed_elites = elite_items if self.topology_tabu is not None else self._assess_all(elites, spec, state, train=False)
         assessed_children = self._assess_all(children, spec, state, train=True)
         if self.topology_tabu is not None:

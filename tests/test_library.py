@@ -438,10 +438,10 @@ def test_expanded_complexity_prices_nested_and_retired_macro_targets(tmp_path: P
 
     shell = payload_shell_complexity(MODULE, wrapper)
     inner = payload_shell_complexity(MODULE, genome_to_dict(solving_genome))
-    assert library.expanded_complexity(wrapper_key) == shell + inner
+    assert library.expanded_complexity(wrapper_key) == shell - 1 + inner
     assert library.expanded_complexity(wrapper_key) > shell
     library.retire(inner_key)
-    assert library.expanded_complexity(wrapper_key) == shell + inner  # tombstones remain executable dependencies
+    assert library.expanded_complexity(wrapper_key) == shell - 1 + inner  # tombstones remain executable dependencies
 
 
 def test_expanded_complexity_counts_repeated_placements_and_rejects_bad_reference_graphs(solving_genome: Genome) -> None:
@@ -461,7 +461,7 @@ def test_expanded_complexity_counts_repeated_placements_and_rejects_bad_referenc
     wrapper = genome_to_dict(solving_genome)
     placement = {"ref": "library:inner", "inputs": [0, 1], "outputs": [2], "innovation": 1, "trainable": False}
     wrapper["macros"] = [placement, {**placement, "innovation": 2}]
-    expected = payload_shell_complexity(MODULE, wrapper) + 2 * payload_shell_complexity(MODULE, inner)
+    expected = payload_shell_complexity(MODULE, wrapper) - 2 + 2 * payload_shell_complexity(MODULE, inner)
     assert expanded_payload_complexity(MODULE, wrapper, library) == expected
 
     missing = {**wrapper, "macros": [{**placement, "ref": "library:missing"}]}

@@ -19,7 +19,7 @@ def _task(values: list[int], *, query_value: int = 7) -> Task:
 
 
 def _config(**overrides: object) -> CrossValidationConfig:
-    return replace(CrossValidationConfig(enabled=True, max_folds=5, min_folds=2, pass_fraction=0.5), **overrides)
+    return replace(CrossValidationConfig(enabled=True, max_folds=5, min_folds=2, pass_fraction=0.5, policy_version=1), **overrides)
 
 
 def test_support_folds_use_strict_majority_and_never_use_real_query() -> None:
@@ -52,10 +52,10 @@ def test_structured_fold_exactness_takes_precedence_over_dense_accuracy() -> Non
     assert result.folds_passed == 0
 
 
-def test_validation_is_not_applicable_with_one_support_example() -> None:
+def test_validation_is_inconclusive_with_one_support_example() -> None:
     result = SupportCrossValidator(_config(), accept_threshold=0.95).run(_task([0]), lambda *_args: {}, deadline=None)
-    assert result.status == "not_applicable"
-    assert result.admits
+    assert result.status == "inconclusive"
+    assert not result.admits
 
 
 def test_expired_validation_is_inconclusive() -> None:

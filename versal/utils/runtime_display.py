@@ -224,6 +224,13 @@ class RuntimeDisplay:
                 "query",
             ),
         )
+        task_metrics = getattr(attempt, "task_metrics", None) or {}
+        quality_states = {1: "insufficient coverage", 2: "non-discriminating baseline", 3: "undefined evidence"}
+        for split, label in (("support", "Support quality"), ("query", "Held-out quality")):
+            if f"{split}_quality" in task_metrics:
+                status = int(task_metrics.get(f"{split}_quality_status", 0))
+                value = f"{task_metrics[f'{split}_quality']:.4f}" if status == 0 else quality_states.get(status, "unavailable")
+                grid.add_row(label, Text(value, style="bold yellow"))
         validation_status = getattr(attempt, "validation_status", "not_run")
         if validation_status == "exhaustive":
             grid.add_row("Validation", "complete Boolean input domain verified")
@@ -231,7 +238,10 @@ class RuntimeDisplay:
             validation_metrics = getattr(attempt, "validation_metrics", None) or {}
             passed = int(validation_metrics.get("cv_folds_passed", 0.0))
             completed = int(validation_metrics.get("cv_folds_completed", 0.0))
-            grid.add_row("Selected-path support folds", f"{validation_status} · {passed}/{completed} folds passed")
+            if validation_metrics.get("validation_policy_version", 0) >= 2:
+                grid.add_row("Selected-path support folds", f"{validation_status} · {completed} folds · pooled quality {validation_metrics.get('cv_quality', 0):.4f}")
+            else:
+                grid.add_row("Selected-path support folds", f"{validation_status} · {passed}/{completed} folds passed")
         diagnostic = getattr(attempt, "diagnostic_observation", None) or {}
         if diagnostic and getattr(attempt, "support_accuracy", None) is None:
             diagnostic_label = "subtask" if diagnostic.get("executable") else "router"
@@ -320,8 +330,9 @@ class RuntimeDisplay:
         table.add_row("Outcomes", " · ".join(f"{name} {count}" for name, count in sorted(outcomes.items())) or "none")
         table.add_row("Elapsed", _duration(seconds))
         table.add_row("Library size", str(library_size))
-        stopped = status == "stopped"
-        self.console.print(Panel(table, title="Run stopped gracefully" if stopped else "Run complete", border_style="yellow" if stopped else "green"))
+        stopped = status in {"stopped", "time_limit"}
+        title = "Run time limit reached" if status == "time_limit" else "Run stopped gracefully" if stopped else "Run complete"
+        self.console.print(Panel(table, title=title, border_style="yellow" if stopped else "green"))
 
 
 class NullRuntimeDisplay:

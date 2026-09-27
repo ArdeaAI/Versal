@@ -14,6 +14,7 @@ TOP_LEVEL_CONFIGS = {
     "configs/full_cluster-lattice.toml",
     "configs/preflight.toml",
     "configs/preflight-lattice.toml",
+    "configs/review_hour.toml",
     "configs/smoke.toml",
     "configs/xor_repro.toml",
 }

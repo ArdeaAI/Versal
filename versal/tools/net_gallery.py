@@ -131,7 +131,9 @@ def refresh_results_run(
             row["net"] = f"FAIL:{type(error).__name__}"
 
         try:
-            checkpoint = json.loads((directory / "checkpoint.json").read_text())
+            from versal.checkpoint import read_checkpoint
+
+            checkpoint = read_checkpoint(directory)
             raw_history = checkpoint["loop_state"]["module_species_history"]
             history = [{int(species_id): int(count) for species_id, count in snapshot.items()} for snapshot in raw_history]
             results.render_speciation(directory, history, title=f"module species through task {task_cursor}")

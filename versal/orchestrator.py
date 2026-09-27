@@ -13,10 +13,10 @@ from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, Callable
 
-from versal.cross_validation import CrossValidationConfig, SupportCrossValidator, fresh_composition_glue, fresh_genome_weights
-from versal.dataset.icarus import Level0Encoder, Task, encode_task
+from versal.cross_validation import CrossValidationConfig, SupportCrossValidator
+from versal.dataset.icarus import Level0Encoder, Task
 from versal.decompose import Subtask, build_decomposers
-from versal.evaluation import fit_query_target, without_query
+from versal.evaluation import encode, without_query
 from versal.evolution.composition import BIAS_REF, CompEdgeGene, CompNodeGene, CompNodeKind, CompositionGenome, GlueValues, IndexRun, PortMap, comp_from_dict, comp_to_dict
 from versal.evolution.evolver import EvolverState
 from versal.evolution.genome import Genome, InnovationTracker, genome_from_dict, genome_to_dict
@@ -75,7 +75,7 @@ def comp_task_spec(task: Task, *, include_query: bool = True, structured_grid: b
 
         encoded = encode_structured_grid(task, encoder, include_query=include_query)
     if encoded is None:
-        encoded = fit_query_target(encode_task(task, encoder))
+        encoded = encode(task, encoder)
     if not include_query:
         from versal.structured import StructuredGridEncoded
 
@@ -119,7 +119,13 @@ _TASK_METRIC_SUFFIXES = (
 
 
 def _task_metrics(metrics: dict[str, float]) -> dict[str, float]:
-    return {key: float(value) for key, value in metrics.items() if key.startswith(("support_", "query_")) and key.endswith(_TASK_METRIC_SUFFIXES) and math.isfinite(float(value))}
+    return {
+        key: float(value)
+        for key, value in metrics.items()
+        if key.startswith(("support_", "query_"))
+        and (key.endswith(_TASK_METRIC_SUFFIXES) or any(term in key for term in ("quality", "precision", "recall", "coverage", "macro_f1", "normalized_mse", "baseline_kind")))
+        and math.isfinite(float(value))
+    }
 
 
 def _task_metrics_of(result: StrategyResult) -> dict[str, float]:
@@ -145,6 +151,7 @@ class Orchestrator:
         proctor: Any = None,
         shutdown_requested: Callable[[], bool] | None = None,
     ) -> None:
+        self.run_deadline = getattr(getattr(proctor, "run_budget", None), "deadline", None)
         table = config.get("orchestrator", {})
         self.accept_metric = str(table.get("accept_metric", "query_accuracy"))
         self.search_metric = str(table.get("search_metric", self.accept_metric))
@@ -315,15 +322,21 @@ class Orchestrator:
         self._display_depth = depth
         local_deadline = (now + self.max_task_seconds) if self.max_task_seconds > 0 else None
         total_deadline = getattr(self, "_total_task_deadline", None)
-        deadlines = [deadline for deadline in (local_deadline, total_deadline) if deadline is not None]
+        deadlines = [deadline for deadline in (local_deadline, total_deadline, self.run_deadline) if deadline is not None]
         self._task_deadline = min(deadlines) if deadlines else None
         available = max(0.0, self._task_deadline - now) if self._task_deadline is not None else None
         reserve = self.cross_validation_config.reserve_seconds(available)
         self._solve_deadline = self._task_deadline - reserve if self._task_deadline is not None else None
         BOARD.clock(available)
+        from versal.provenance import training_fingerprints
+
+        previous_training = getattr(self.library, "training_fingerprints", None)
+        self.library.training_fingerprints = training_fingerprints(task.support)
+        self.library.record_training(self.library.training_fingerprints)
         try:
             return self._solve_timed(task, depth)
         finally:
+            self.library.training_fingerprints = previous_training
             self._solve_started, self._active_stages, self._solve_deadline, self._task_deadline = previous_timing
             self._display_depth = previous_display_depth
             if depth == 0:
@@ -558,7 +571,7 @@ class Orchestrator:
         if stages is not None:
             stages["cross_validation"] = round(stages.get("cross_validation", 0.0) + validation.seconds, 3)
         if validation.folds_completed:
-            detail = f"{validation.folds_passed}/{validation.folds_completed} support folds passed"
+            detail = f"{validation.folds_completed}/{validation.folds_planned} folds · pooled quality {validation.quality:.4f}"
         elif validation.status == "exhaustive":
             detail = "verified support covers the complete Boolean input domain"
         elif validation.status == "not_applicable":
@@ -589,8 +602,12 @@ class Orchestrator:
         if strategy is None:
             return {}
         evolver = strategy.evolver
-        fresh = fresh_genome_weights(genome, seed)
+        from versal.provenance import FoldLibrary
+
+        private_library = FoldLibrary(self.library, task.query, seed)
+        fresh = private_library.genome(genome, seed)
         adapter = strategy._adapter(task, include_query=True)
+        adapter.validation_library = private_library
         state = EvolverState([], InnovationTracker.from_genomes([fresh]), random.Random(seed))
         previous_deadline, previous_callback = evolver.deadline, evolver.deadline_exceeded
         evolver.deadline = deadline
@@ -611,8 +628,11 @@ class Orchestrator:
         sites = valid_sites(task.support)
         selected = deterministic_sites(sites, strategy.train_sites, salt=f"cv:{seed}:{contract.identity}")
         encoded = encode_sites(task, selected, contract, chunk_size=strategy.verify_chunk_size, deadline=deadline)
-        adapter = FieldAdapter(encoded, encoded, contract, max_inline_depth=strategy.evolver.max_inline_depth, library=self.library)
-        fresh = fresh_genome_weights(genome, seed)
+        from versal.provenance import FoldLibrary
+
+        private_library = FoldLibrary(self.library, task.query, seed)
+        adapter = FieldAdapter(encoded, encoded, contract, max_inline_depth=strategy.evolver.max_inline_depth, library=private_library)
+        fresh = private_library.genome(genome, seed)
         state = EvolverState([], InnovationTracker.from_genomes([fresh]), random.Random(seed))
         evolver = strategy.evolver
         previous_deadline, previous_callback = evolver.deadline, evolver.deadline_exceeded
@@ -628,13 +648,16 @@ class Orchestrator:
 
     def _evaluate_composition_fold(self, comp: CompositionGenome, task: Task, seed: int, deadline: float | None) -> dict[str, float]:
         spec = comp_task_spec(task, structured_grid=self.structured_grid)
-        fresh = fresh_composition_glue(comp, seed, dense_scale=self.loop.glue_scale)
-        champions = {species_id: fresh_genome_weights(genome, seed ^ species_id) for species_id, genome in self.state.species_champions.items()}
+        from versal.provenance import FoldLibrary
+
+        private_library = FoldLibrary(self.library, task.query, seed)
+        fresh = private_library.composition(comp, seed)
+        champions = {species_id: private_library.genome(genome, seed ^ species_id) for species_id, genome in self.state.species_champions.items()}
         assessed = assess_composition_pure(
             fresh,
             spec,
             champions,
-            self.library,
+            private_library,
             self.loop.max_inline_depth,
             train=True,
             train_op=self.loop.evolver.train_op,
@@ -1262,6 +1285,10 @@ class Orchestrator:
         summary = self.library.summary(old_key)
         if summary is None:
             return
+        from versal.scoring import POLICY_VERSIONS
+
+        if self.accept_metric == "support_quality" and summary.get("policy_versions") != POLICY_VERSIONS:
+            return
         stored_metric = float(summary.get("accepted_metric", 0.0))
         stored_robustness = float(summary.get("weight_robustness", 0.0))
         weakly_dominates = candidate.metric >= stored_metric and candidate.robustness >= stored_robustness
@@ -1417,6 +1444,25 @@ class Orchestrator:
             assessment = self._quick_assessment(entry, task, spec)
             if assessment is None or not self._accepts_item(assessment):
                 continue
+            from versal.provenance import training_fingerprints
+            from versal.scoring import POLICY_VERSIONS
+
+            evidence_current = (
+                entry.provenance.get("policy_versions") == POLICY_VERSIONS
+                and entry.provenance.get("validation_training_fingerprints") == training_fingerprints(task.support)
+                and entry.provenance.get("validation_status") in {"passed", "exhaustive"}
+            )
+            if self.cross_validation_config.enabled and not evidence_current:
+                candidate = StrategyResult("lookup", self._metric(assessment), 0, champion_metrics=dict(assessment.metrics))
+                if entry.entry_type == MODULE:
+                    candidate.champion_genome = genome_from_dict(entry.payload)
+                    candidate.field_template = entry.payload.get("field_template")
+                else:
+                    candidate.champion_comp = AssessedComposition(comp_from_dict(entry.payload), dict(assessment.metrics), 0.0, None)
+                self._cross_validate_result(candidate, task)
+                if not self._accepts_result(candidate):
+                    self._consider_parent_report_result(candidate, depth=getattr(self, "_display_depth", 0))
+                    continue
             self.library.note_reuse(entry.key, channel="lookup")
             metric = self._metric(assessment)
             shutdown_before_report = self.blind_query and self._shutdown_requested()
@@ -1995,11 +2041,17 @@ class Orchestrator:
             entry_type=COMPOSITION, payload=comp_to_dict(detached), io=self._io_of(task, spec), provenance=provenance, level=level, dependency=depth > 0 or self._stepping_stone
         )
 
-    @staticmethod
-    def _validation_provenance(result: StrategyResult) -> dict[str, Any]:
+    def _validation_provenance(self, result: StrategyResult) -> dict[str, Any]:
         if result.validation_status == "not_run" and not result.validation_metrics:
             return {}
-        return {"validation_status": result.validation_status, **result.validation_metrics}
+        from versal.scoring import POLICY_VERSIONS
+
+        return {
+            "validation_status": result.validation_status,
+            **result.validation_metrics,
+            "policy_versions": dict(POLICY_VERSIONS),
+            "validation_training_fingerprints": list(self.library.training_fingerprints or []),
+        }
 
     # skeleton wiring
 
@@ -2120,6 +2172,9 @@ class Orchestrator:
         return float(metrics.get(self.accept_metric, 0.0))
 
     def _accepts_metrics(self, metrics: dict[str, float]) -> bool:
+        if self.accept_metric.endswith("_quality"):
+            if not metrics.get(self.accept_metric + "_defined", 0) or not math.isfinite(metrics.get(self.accept_metric.removesuffix("quality") + "loss", 0)):
+                return False
         return self._accept_value(metrics) >= self.accept_threshold
 
     def _accepts_item(self, item: Any) -> bool:
@@ -2217,6 +2272,9 @@ class Orchestrator:
             size_metrics.setdefault("champion_complexity", float(shell))
             size_metrics["champion_shell_complexity"] = float(shell)
             size_metrics["champion_expanded_complexity"] = float(rank.complexity)
+            for name in ("legacy_expanded_complexity", "unique_parameters", "complexity_policy_version"):
+                if name in result.champion_metrics:
+                    size_metrics[f"champion_{name}"] = result.champion_metrics[name]
         return Attempt(
             task=task,
             depth=depth,

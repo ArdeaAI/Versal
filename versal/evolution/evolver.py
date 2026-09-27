@@ -67,12 +67,21 @@ class TaskAdapter:
     # per-axis lengths, so grid-aware evaluate ops (augmented_vote) read the shape from here.
     grid_shape: tuple[int, ...] | None = None
     max_inline_depth: int = DEFAULT_MAX_INLINE_DEPTH
+    validation_library: Any = None
 
     def decode(self, genome: Genome) -> SubstrateModule:
         # A genome that evolved refine_steps > 1 decodes to the iterative-refinement substrate (the
         # same static input re-applied with state carried across passes); steps == 1 keeps the exact
         # feedforward path, so the flat search is unchanged until refinement is actually evolved.
-        return decode_module(genome, self.n_inputs, self.n_outputs, max_inline_depth=self.max_inline_depth)
+        from versal.library import macro_resolver
+
+        return decode_module(
+            genome,
+            self.n_inputs,
+            self.n_outputs,
+            max_inline_depth=self.max_inline_depth,
+            macro_resolver=macro_resolver(self.validation_library) if self.validation_library is not None else None,
+        )
 
     def evaluate(self, module: SubstrateModule) -> dict[str, float]:
         from versal.structured import StructuredGridEncoded, evaluate_structured_grid
@@ -183,6 +192,7 @@ class Evolver:
     init_params: dict[str, Any] = field(default_factory=dict)
     deadline_exceeded: Callable[[], bool] | None = None
     deadline: float | None = None
+    assessment_batch_size: int = 4
     work_evaluations: int = 0
     work_optimizer_steps: int = 0
 
@@ -564,7 +574,7 @@ class Evolver:
         for item in population:
             if item.descriptor is None and item.module is not None:
                 item.descriptor = compute_descriptor(item.module, probe)
-        scored = [item for item in population if item.descriptor is not None and item.module is not None]
+        scored = [item for item in population if item.descriptor is not None and item.fitness > _FLOOR_FITNESS]
         if not scored:
             return
         dimension = len(scored[0].descriptor or ())
@@ -584,13 +594,11 @@ class Evolver:
         state.generation += 1
         self.species_history = state.species_history
 
-    def _next_generation(
-        self,
-        assessed: list[Assessed],
-        ctx: MutationContext,
-        state: EvolverState,
-        adapter: Adapter,
-    ) -> list[Assessed]:
+    def prepare_generation(self, assessed: list[Assessed], state: EvolverState) -> tuple[list[Assessed | None], list[Genome], list[int]]:
+        """
+        Produce exactly the usual offspring before resumable assessment batches.
+        """
+        ctx = self._context(state)
         from versal.evolution.genome import genome_to_dict
 
         state.topology_exhausted = False
@@ -655,6 +663,16 @@ class Evolver:
         if self.topology_tabu is not None and child_slots == [] and any(plan.n_offspring > 0 for plan in plans):
             state.topology_exhausted = True
             self.topology_tabu.exhausted = True
+        return next_assessed, children, child_slots
+
+    def _next_generation(
+        self,
+        assessed: list[Assessed],
+        ctx: MutationContext,
+        state: EvolverState,
+        adapter: Adapter,
+    ) -> list[Assessed]:
+        next_assessed, children, child_slots = self.prepare_generation(assessed, state)
         assessed_children = self.assess_many(children, adapter, state) if children else []
         if self.topology_tabu is not None:
             self.topology_tabu.commit()  # a later crash must not cause this generation to repeat

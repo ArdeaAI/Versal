@@ -65,6 +65,7 @@ class OrchestratedTrial(Proctor):
         # Resume state is persisted every `checkpoint_every` tasks (default 1 = bit-stable resume);
         # the per-task run_summary record is always written regardless of this cadence.
         self.checkpoint_every = max(1, int(table.get("checkpoint_every", 1)))
+        self.pending_task: dict[str, int] | None = None
         self.task_records: list[dict[str, Any]] = []
         self.interruptions: list[dict[str, Any]] = []
         self.display = RuntimeDisplay(console, verbose=logger.isEnabledFor(logging.INFO))
@@ -105,6 +106,17 @@ class OrchestratedTrial(Proctor):
         self.hardware_profile = capture_hardware_profile().to_dict()
 
     def run(self) -> dict[str, Any]:
+        from versal.utils.run_budget import RunBudget
+
+        self.run_budget = RunBudget(float(self.config.get("max_run_seconds", 0)), float(self.config.get("finalization_reserve_seconds", 0)), self.shutdown.request)
+        self.run_budget.start()
+        self.loop.evolver.deadline = self.run_budget.deadline
+        try:
+            return self._run()
+        finally:
+            self.run_budget.close()
+
+    def _run(self) -> dict[str, Any]:
         run_started = time.perf_counter()
         if self.resume_dir:
             self.run_dir = Path(self.resume_dir)
@@ -150,7 +162,11 @@ class OrchestratedTrial(Proctor):
             while task_cursor < self.tasks_to_run:
                 if self.shutdown.requested:
                     break
-                index = self.scheduler.next_index(self.pool, state.rng)
+                if self.pending_task is not None:
+                    index = self.pending_task["index"]
+                    self.pending_task = None
+                else:
+                    index = self.scheduler.next_index(self.pool, state.rng)
                 entry = self.pool[index]
                 active_entry = entry
                 self.display.task_started(task_cursor + 1, self.tasks_to_run, entry.rung, entry.name)
@@ -168,11 +184,13 @@ class OrchestratedTrial(Proctor):
                     state.generation += isolated_generations
                     module_pool_sizes = {}
                 task_seconds = time.perf_counter() - task_started
+                if self.run_budget.poll() and solution is None:
+                    self.pending_task = {"index": index, "cursor": task_cursor}
                 task_cursor += 1
                 orchestrator.finish_root_task(attempt)
                 self.library.flush_stats()  # deferred bump_stats writes land at the task boundary
                 new_library_keys = [key for key in self.library.keys() if key not in library_keys_before]
-                if hasattr(self.scheduler, "observe"):  # feedback-driven schedulers (regret); others untouched
+                if self.pending_task is None and hasattr(self.scheduler, "observe"):  # incomplete work is not scheduler feedback
                     self.scheduler.observe(entry.rung, attempt.metric if attempt is not None else 0.0, solution is not None)
                 self._log_task(orchestrator, state, task_cursor, task_seconds, module_pool_sizes)
                 # Durable record EVERY task, regardless of admission: a run is now measurable and
@@ -196,7 +214,7 @@ class OrchestratedTrial(Proctor):
                 active_task_started = None
                 self._write_run_summary(orchestrator, state, task_cursor, status="running")
                 if new_library_keys:
-                    self._checkpoint(orchestrator, state, task_cursor, new_library_keys, solution)
+                    self._checkpoint(orchestrator, state, task_cursor, new_library_keys, solution, artifact_index=len(self.task_records))
                 if self.archive_manager is not None and self.archive_manager.due(task_cursor):
                     self._archive_boundary(orchestrator, state, task_cursor)
                 elif task_cursor % self.checkpoint_every == 0:
@@ -244,6 +262,8 @@ class OrchestratedTrial(Proctor):
             raise
 
         try:
+            cleanup_started = time.perf_counter()
+            self.run_budget.poll()
             gracefully_stopped = self.shutdown.requested
             self.shutdown.restore_terminal()
             self.display.close()
@@ -258,9 +278,12 @@ class OrchestratedTrial(Proctor):
             self._persist_resume_state(orchestrator, state, task_cursor)
             if self.gc_enabled and not self.fresh_per_task:
                 self._run_gc(state)
-            final_status = "stopped" if gracefully_stopped or self.shutdown.requested else "done"
+            self.cleanup_seconds = time.perf_counter() - cleanup_started
+            final_status = "time_limit" if self.run_budget.time_limit else "stopped" if gracefully_stopped or self.shutdown.requested else "done"
             self._write_run_summary(orchestrator, state, task_cursor, status=final_status)
             self._publish_final_archive(orchestrator, state, task_cursor, status=final_status)
+            self.cleanup_seconds = time.perf_counter() - cleanup_started
+            self._write_run_summary(orchestrator, state, task_cursor, status=final_status)
             self.results = {
                 "status": final_status,
                 "tasks_attempted": task_cursor,
@@ -651,6 +674,7 @@ class OrchestratedTrial(Proctor):
         if directory is None:
             raise FileNotFoundError(f"no checkpoint found under {self.run_dir}")
         data = checkpoint.read_checkpoint(directory)
+        self.pending_task = data.get("pending_task")
         self._restored_search_state = data.get("search_state")
         if "torch_rng" in data:
             from versal.strategy_sessions import restore_torch_rng
@@ -660,7 +684,12 @@ class OrchestratedTrial(Proctor):
         state = state_from_dict(data["loop_state"], rng)
         self.scheduler.load_state_dict(data["schedule"])
         cast(Any, self.loop.evolver.speciate).load_state_dict(data["speciation"])
-        return state, int(data["task_cursor"]), attempts_from_dicts(data["attempts"]), {k: int(v) for k, v in data["counters"].items()}
+        return (
+            state,
+            int(self.pending_task["cursor"] if self.pending_task is not None else data["task_cursor"]),
+            attempts_from_dicts(data["attempts"]),
+            {k: int(v) for k, v in data["counters"].items()},
+        )
 
     def _load_prior_records(self) -> list[dict[str, Any]]:
         """On resume, recover the per-task records already written so run_summary.json stays
@@ -818,7 +847,18 @@ class OrchestratedTrial(Proctor):
             repeated_attempts += int(bool(record.get("is_repeat")) if "is_repeat" in record else identity in seen_tasks)
             seen_tasks.add(identity)
         unique_tasks_attempted = len(seen_tasks)
+        from versal.scoring import POLICY_VERSIONS
+
         summary = {
+            "policy_versions": dict(POLICY_VERSIONS),
+            "pending_task": self.pending_task,
+            "run_budget": {
+                "max_seconds": self.config.get("max_run_seconds", 0),
+                "finalization_reserve_seconds": self.config.get("finalization_reserve_seconds", 0),
+                "cleanup_seconds": getattr(self, "cleanup_seconds", 0.0),
+                "elapsed_seconds": time.perf_counter() - self.run_budget.started if hasattr(self, "run_budget") else 0.0,
+                "scope": "invocation",
+            },
             "run_dir": str(self.run_dir),
             "status": status,
             "config_path": self.config.get("config_path", ""),
@@ -932,6 +972,7 @@ class OrchestratedTrial(Proctor):
             self.run_dir,
             checkpoint.build_orchestrated_payload(
                 task_cursor=task_cursor,
+                pending_task=self.pending_task,
                 rng=state.rng,
                 scheduler=self.scheduler,
                 speciator=self.loop.evolver.speciate,
@@ -1003,8 +1044,10 @@ class OrchestratedTrial(Proctor):
         self.log_scalar("Resources", "main_rss_gb", psutil.Process().memory_info().rss / 1e9, task_cursor)
         self.log_hardware_stats(task_cursor)
 
-    def _checkpoint(self, orchestrator: Orchestrator, state: HierarchicalState, task_cursor: int, new_library_keys: list[str], solution: Solution | None) -> None:
-        directory = self.run_dir / f"task_{task_cursor:04d}"
+    def _checkpoint(
+        self, orchestrator: Orchestrator, state: HierarchicalState, task_cursor: int, new_library_keys: list[str], solution: Solution | None, *, artifact_index: int | None = None
+    ) -> None:
+        directory = self.run_dir / f"task_{task_cursor if artifact_index is None else artifact_index:04d}"
         directory.mkdir(parents=True, exist_ok=True)
         net_key = self._net_artifact_key(new_library_keys, solution.key if solution is not None else None)
         results.write_stats(directory, self._stats(orchestrator, state, task_cursor, new_library_keys, net_key))
@@ -1013,6 +1056,7 @@ class OrchestratedTrial(Proctor):
             directory,
             checkpoint.build_orchestrated_payload(
                 task_cursor=task_cursor,
+                pending_task=self.pending_task,
                 rng=state.rng,
                 scheduler=self.scheduler,
                 speciator=self.loop.evolver.speciate,
@@ -1026,7 +1070,13 @@ class OrchestratedTrial(Proctor):
         rendering.submit_render(results.render_speciation, directory, [dict(row) for row in state.module_species_history], title=f"module species through task {task_cursor}")
         if self.task:
             rendering.flush_renders()  # artifacts upload only finished files
-            for name in ("stats.json", "checkpoint.json", "speciation.png", "net.png"):
+            names = ["stats.json", "checkpoint.json", "speciation.png", "net.png"]
+            checkpoint_path = directory / "checkpoint.json"
+            if checkpoint_path.exists():
+                typed_state = json.loads(checkpoint_path.read_text()).get("typed_state")
+                if typed_state is not None:
+                    names.append(typed_state["file"])
+            for name in names:
                 path = directory / name
                 if path.exists():
                     self.save_artifact(f"task{task_cursor:04d}_{name}", str(path))

@@ -36,11 +36,18 @@ def standard(genome: Genome, module: SubstrateModule, adapter: "Adapter", **_par
 
 
 def _accuracy_key(metrics: dict[str, float]) -> str:
-    # Degenerate tasks have no query split (query_loss = inf); judge those on support fit instead.
-    return "query_accuracy" if math.isfinite(metrics.get("query_loss", math.inf)) else "support_accuracy"
+    return "support_quality" if "support_quality" in metrics else "support_accuracy"
 
 
-def _stacked_split(batched: "BatchedGraphNet", columns: torch.Tensor | None, encoded_input: tuple, encoded_target: tuple, encoder: "DecodingEncoder") -> list[tuple[float, float]]:
+def _stacked_split(
+    batched: "BatchedGraphNet",
+    columns: torch.Tensor | None,
+    encoded_input: tuple,
+    encoded_target: tuple,
+    encoder: "DecodingEncoder",
+    context: object = None,
+    split: str = "support",
+) -> list[dict[str, float]]:
     """One BATCHED forward scores every weight sample at once; per-slice math reuses the shared
     metric helper so numbers cannot drift from the serial path."""
     from versal.dataset.icarus import as_logits, target_positions
@@ -51,10 +58,16 @@ def _stacked_split(batched: "BatchedGraphNet", columns: torch.Tensor | None, enc
     out = batched(x)  # [P, B, n_out_total]
     if columns is not None:
         out = out.index_select(2, columns)
-    results: list[tuple[float, float]] = []
+    results: list[dict[str, float]] = []
     for index in range(out.shape[0]):
         raw = as_logits(out[index], descriptor, target_positions(target))
-        results.append(split_metrics_from_raw(raw, target, mask, descriptor, encoder))
+        from versal.scoring import ScoreContext
+
+        accuracy, loss = split_metrics_from_raw(raw, target, mask, descriptor, encoder)
+        metrics = {f"{split}_accuracy": accuracy, f"{split}_loss": loss}
+        if isinstance(context, ScoreContext):
+            metrics.update(context.metrics(raw, target, mask, x, split=split))
+        results.append(metrics)
     return results
 
 
@@ -65,20 +78,23 @@ def _stacked_sample_metrics(net: "GraphNet", columns: torch.Tensor | None, adapt
 
     population = len(samples)
     batched = BatchedGraphNet([net] * population)
+    from versal.scoring import ScoreContext
+
     encoded = adapter.encoded
+    context = ScoreContext.fit(encoded)
     encoder = getattr(adapter, "encoder")  # checked by the caller's gate; the Adapter protocol does not require it
     with torch.no_grad():
         fill = torch.tensor([float(value) for value in samples]).view(population, 1, 1)
         batched.weights.data = batched.mask.to(batched.weights.dtype) * fill
-        support = _stacked_split(batched, columns, encoded.support_input, encoded.support_target, encoder)
+        support = _stacked_split(batched, columns, encoded.support_input, encoded.support_target, encoder, context, "support")
         query = (
-            _stacked_split(batched, columns, encoded.query_input, encoded.query_target, encoder) if encoded.query_input is not None and encoded.query_target is not None else None
+            _stacked_split(batched, columns, encoded.query_input, encoded.query_target, encoder, context, "query")
+            if encoded.query_input is not None and encoded.query_target is not None
+            else None
         )
     per_sample: list[dict[str, float]] = []
     for index in range(population):
-        support_accuracy, support_loss = support[index]
-        query_accuracy, query_loss = query[index] if query is not None else (0.0, float("inf"))
-        per_sample.append({"support_accuracy": support_accuracy, "support_loss": support_loss, "query_accuracy": query_accuracy, "query_loss": query_loss})
+        per_sample.append({**support[index], **(query[index] if query is not None else {"query_accuracy": 0.0, "query_loss": float("inf")})})
     return per_sample
 
 
@@ -101,9 +117,18 @@ def _sample_metrics(
     path: in hybrid mode the module holds gradient-trained weights the trial later exports and
     saves. Returns (robustness metrics, per-sample metrics, best index).
     """
+    from versal.scoring import policy
+
     core_net, columns = module.core()
     stacked = batched_samples is True or (batched_samples == "auto" and core_net is not None and core_net.n >= STACKED_AUTO_MIN_NODES)
-    if stacked and core_net is not None and getattr(adapter, "encoder", None) is not None and getattr(adapter, "encoded", None) is not None:
+    if (
+        stacked
+        and core_net is not None
+        and getattr(adapter, "encoder", None) is not None
+        and getattr(adapter, "encoded", None) is not None
+        and not hasattr(adapter.encoded, "shape_program")
+        and not (getattr(adapter.encoded, "support_shapes", ()) and policy(adapter.encoded.support_target[2]) == "exact")
+    ):
         per_sample = _stacked_sample_metrics(core_net, columns, adapter, samples)
     else:
         trainable = [parameter for parameter in module.parameters() if parameter.requires_grad]
@@ -118,15 +143,19 @@ def _sample_metrics(
                 parameter.copy_(original)
 
     key = _accuracy_key(per_sample[0])
-    accuracies = [metrics[key] for metrics in per_sample]
-    mean = sum(accuracies) / len(accuracies)
-    variance = sum((value - mean) ** 2 for value in accuracies) / len(accuracies)
+    qualities = [metrics[key] for metrics in per_sample]
+    accuracies = [metrics["support_accuracy"] for metrics in per_sample]
+    mean = sum(qualities) / len(qualities)
+    variance = sum((value - mean) ** 2 for value in qualities) / len(qualities)
     best_index = max(
         range(len(per_sample)),
-        key=lambda i: (per_sample[i]["query_accuracy"], per_sample[i]["support_accuracy"], -per_sample[i]["support_loss"]),
+        key=lambda i: (per_sample[i].get("support_quality", per_sample[i]["support_accuracy"]), -per_sample[i]["support_loss"]),
     )
     robustness = {
-        "mean_sample_accuracy": mean,
+        "mean_sample_accuracy": sum(accuracies) / len(accuracies),
+        "mean_sample_quality": mean,
+        "max_sample_quality": max(qualities),
+        "min_sample_quality": min(qualities),
         "max_sample_accuracy": max(accuracies),
         "min_sample_accuracy": min(accuracies),
         "mean_sample_loss": sum(metrics["support_loss"] for metrics in per_sample) / len(per_sample),
@@ -210,26 +239,18 @@ def augmented_vote(
     if int(input_maps[0].numel()) != int(adapter.n_inputs):
         return baseline  # encoder padded or truncated; the permutation would misalign
 
-    from versal.dataset.icarus import as_logits, target_positions
-    from versal.evaluation import split_metrics_from_raw
-
     cells = int(grid[0]) * int(grid[1])
     output_maps = None
     if adapter.n_outputs % cells == 0:
         output_maps = _d4_index_maps((int(grid[0]), int(grid[1]), adapter.n_outputs // cells))
 
-    def voted_pair(encoded_input: tuple, encoded_target: tuple) -> tuple[float, float]:
-        x, _input_descriptor = encoded_input
-        target, mask, descriptor = encoded_target
-        votes = _voted_raw(module, x, input_maps, output_maps, adapter.n_outputs)
-        raw = as_logits(votes, descriptor, target_positions(target))
-        return split_metrics_from_raw(raw, target, mask, descriptor, encoder)
+    from versal.evaluation import evaluate
 
-    support_accuracy, support_loss = voted_pair(encoded.support_input, encoded.support_target)
-    voted = {"support_accuracy": support_accuracy, "support_loss": support_loss, "query_accuracy": 0.0, "query_loss": float("inf")}
-    if encoded.query_input is not None and encoded.query_target is not None:
-        query_accuracy, query_loss = voted_pair(encoded.query_input, encoded.query_target)
-        voted.update({"query_accuracy": query_accuracy, "query_loss": query_loss})
+    class VotedModule(torch.nn.Module):
+        def forward(self, values: torch.Tensor) -> torch.Tensor:
+            return _voted_raw(module, values, input_maps, output_maps, adapter.n_outputs)
+
+    voted = evaluate(VotedModule(), encoded, encoder)
     unvoted = {f"unvoted_{key}": baseline[key] for key in ("support_accuracy", "support_loss", "query_accuracy", "query_loss") if key in baseline}
     return {**baseline, **unvoted, **voted, "vote_views": float(len(input_maps))}
 

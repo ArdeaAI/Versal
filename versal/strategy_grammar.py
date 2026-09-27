@@ -46,8 +46,8 @@ class GrammarStrategy:
             from versal.grammar import load_grammar
 
             stamp = json.loads(stamp_path.read_text())
-            if stamp == {"token": token, "params": json.loads(json.dumps(params))}:
-                self._grammar, self._completed_token = load_grammar(runtime.library), token
+            if stamp.get("params") == json.loads(json.dumps(params)):
+                self._grammar, self._completed_token = load_grammar(runtime.library), stamp.get("token")
         if self._grammar is not None and token == self._completed_token:
             return True
         if self._preparation is None:
@@ -66,7 +66,7 @@ class GrammarStrategy:
             self._preparation = None
             path = runtime.library.root / "grammar" / "preparation.json"
             path.unlink(missing_ok=True)
-        return complete
+        return complete or self._grammar is not None
 
     def save_preparation(self, runtime: StrategyRuntime) -> None:
         """

@@ -21,6 +21,7 @@ class SpatialStrategy:
     chunk_size: int = 32768
     max_expanded_edges: int = 1_000_000
     max_activation_cells: int = 8_000_000
+    microbatch_size: int = 8
 
     def preflight(self, task: Task, runtime: StrategyRuntime) -> StrategyPreflight:
         try:
@@ -28,7 +29,7 @@ class SpatialStrategy:
         except ValueError as error:
             return StrategyPreflight(False, self.name, reason=str(error))
         edges = contract.output_width * 2
-        cells = (contract.input_width + contract.output_width + 1) * len(task.support)
+        cells = contract.input_width + contract.output_width + 1
         if edges > self.max_expanded_edges or cells > self.max_activation_cells:
             return StrategyPreflight(
                 False,
@@ -42,7 +43,7 @@ class SpatialStrategy:
             candidate_bytes=edges * 4 + 1024,
             population_size=self.evolver.pop_size,
             optimizer_bytes=edges * 12 * workers,
-            activation_bytes=cells * 4 * workers,
+            activation_bytes=cells * min(len(task.support), self.microbatch_size, max(1, self.max_activation_cells // max(1, cells))) * 4 * workers,
             work_operations=edges * len(task.support),
             detail=f"raw tensor {contract.input_shape} -> {contract.output_shape}; sparse neuron recipe",
         )
@@ -59,6 +60,7 @@ class SpatialStrategy:
             max_inline_depth=self.evolver.max_inline_depth,
             max_expanded_edges=self.max_expanded_edges,
             max_activation_cells=self.max_activation_cells,
+            microbatch_size=self.microbatch_size,
         )
 
     def evaluate_report(self, genome: Genome, task: Task) -> dict[str, float]:

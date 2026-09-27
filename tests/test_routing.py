@@ -600,6 +600,7 @@ def test_route_life_ages_once_per_routed_task_and_reuse_revives_the_expert(tmp_p
 
     def record_active_route() -> dict[str, float]:
         active_index = service.net._vertex_order.index(active_name)
+        service.net.last_vertex_names = list(service.net._vertex_order)
         service.net.last_selections = [torch.tensor([[active_index]], dtype=torch.long)]
         service.net.last_probs = [torch.tensor([[1.0]])]
         service.net.last_gate_stats = {active_name: 1.0}

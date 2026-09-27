@@ -260,7 +260,7 @@ def task_content_fingerprint(task: Task) -> str:
     """
     Identify exact support and its complete contract, without inspecting query labels.
     """
-    digest = hashlib.sha256(json.dumps({"version": 2, "kind": task.meta.kind.value, "fixed_split": task.meta.fixed_split}).encode())
+    digest = hashlib.sha256(b"contract-support-v3")
     for pair in task.support:
         for field_value in pair:
             contract = {

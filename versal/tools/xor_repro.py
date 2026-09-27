@@ -94,7 +94,9 @@ def run_seed(
     library = ModuleLibrary(directory / "library")
     loop.attach_library(library)
     set_macro_resolver(macro_resolver(library))
-    restored = json.loads(checkpoint_path.read_text()) if resume and checkpoint_path.exists() else None
+    from versal.compact_state import read_document
+
+    restored = read_document(checkpoint_path) if resume and checkpoint_path.exists() else None
     state = state_from_dict(restored["loop"], deserialize_rng(restored["rng"])) if restored else loop.fresh_state(random.Random(seed))
     if restored:
         loop.evolver.speciate.load_state_dict(restored["speciation"])

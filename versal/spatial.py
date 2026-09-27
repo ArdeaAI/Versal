@@ -440,6 +440,7 @@ class SpatialNet(SubstrateModule):
         self._incoming: dict[int, list[ConnectionGene]] = {node: [] for node in genome.nodes}
         for edge in genome.enabled_connections():
             self._incoming[edge.out_id].append(edge)
+        self.microbatch_size: int = 8
         self.training_groups: list[tuple[SpatialContract, torch.Tensor, torch.Tensor, torch.Tensor]] = []
         self._index_cache: dict[Any, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
         self._cached_indices = 0
@@ -566,22 +567,31 @@ class SpatialNet(SubstrateModule):
             previous = values
         return torch.cat([previous[node] for node in genome.output_ids], dim=1)
 
-    def training_loss(self, encoded: EncodedTask) -> torch.Tensor:
+    def training_loss_batches(self, encoded: EncodedTask):
+        """
+        Yield weighted microbatch losses; backward each before constructing the next graph.
+        """
         if not self.training_groups:
             data, _ = encoded.support_input
             target, mask, descriptor = encoded.support_target
-            return loss_fn(as_logits(self(data), descriptor, target.shape[-1]), target, descriptor, mask)
+            yield loss_fn(as_logits(self(data), descriptor, target.shape[-1]), target, descriptor, mask)
+            return
         device = next(self.parameters(), torch.empty(0)).device
-        total = torch.zeros((), device=device)
-        count = 0
+        count = sum(int((~mask).sum()) for _, _, _, mask in self.training_groups)
         for contract, data, target, mask in self.training_groups:
-            valid = int((~mask).sum())
-            if valid == 0:
-                continue
-            raw = as_logits(self.forward_bound(data.to(device), contract), contract.output_descriptor, math.prod(contract.output_shape))
-            total = total + loss_fn(raw, target.to(device), contract.output_descriptor, mask.to(device)) * valid
-            count += valid
-        return total / max(1, count)
+            size = getattr(self, "microbatch_size", 8)
+            for start in range(0, len(data), size):
+                if expired(self.deadline):
+                    raise TimeoutError("spatial training reached its stop boundary")
+                batch_mask = mask[start : start + size].to(device)
+                valid = int((~batch_mask).sum())
+                if valid == 0:
+                    continue
+                raw = as_logits(self.forward_bound(data[start : start + size].to(device), contract), contract.output_descriptor, math.prod(contract.output_shape))
+                yield loss_fn(raw, target[start : start + size].to(device), contract.output_descriptor, batch_mask) * (valid / max(1, count))
+
+    def training_loss(self, encoded: EncodedTask) -> torch.Tensor:
+        return sum(self.training_loss_batches(encoded), torch.zeros((), device=next(self.parameters(), torch.empty(0)).device))
 
     def export_weights(self) -> dict[tuple[int, int, bool], float]:
         return {(edge.in_id, edge.out_id, edge.recurrent): float(self.weights[str(edge.innovation)][0].detach()) for edge in self.genome.enabled_connections()}
@@ -629,7 +639,10 @@ class SpatialTaskAdapter:
         max_inline_depth: int = DEFAULT_MAX_INLINE_DEPTH,
         max_expanded_edges: int = 1_000_000,
         max_activation_cells: int = 8_000_000,
+        microbatch_size: int = 8,
     ) -> None:
+        self.validation_library = None
+        self.microbatch_size = max(1, microbatch_size)
         self.task = task if include_query else Task(task.meta, task.support, [])
         self.contract = SpatialContract.from_task(task)
         self.encoder = Level0Encoder(self.contract.input_width)
@@ -645,7 +658,13 @@ class SpatialTaskAdapter:
         target_tensor = torch.stack(targets)
         if self.contract.output_type in {"CATEGORICAL", "ORDINAL"}:
             target_tensor = target_tensor.long()
-        self.encoded = EncodedTask((torch.stack(inputs), self.contract.input_descriptor), (target_tensor, torch.stack(masks), self.contract.output_descriptor), None, None)
+        from versal.scoring import with_shapes
+
+        self.encoded = with_shapes(
+            EncodedTask((torch.stack(inputs), self.contract.input_descriptor), (target_tensor, torch.stack(masks), self.contract.output_descriptor), None, None),
+            self.contract.input_shape,
+            self.contract.output_shape,
+        )
 
         grouped: dict[SpatialContract, list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
         for source, target in self.task.support:
@@ -668,12 +687,21 @@ class SpatialTaskAdapter:
             genome.bindings[edge.innovation].upper_count(genome.node_shape(edge.in_id, self.contract), genome.node_shape(edge.out_id, self.contract))
             for edge in genome.enabled_connections()
         )
-        cells = sum(math.prod(genome.node_shape(node, self.contract)) for node in genome.nodes) * len(self.task.support)
+        cells = max(sum(math.prod(genome.node_shape(node, contract)) for node in genome.nodes) for contract, *_ in self.training_groups)
         if edges > self.max_expanded_edges or cells > self.max_activation_cells:
             raise ValueError("spatial candidate exceeds the configured execution budget")
+        from versal.library import macro_resolver
+
         module = SpatialNet(
-            genome, contract=self.contract, chunk_size=self.chunk_size, deadline=self.deadline, library_dir=self.library_dir, max_inline_depth=self.max_inline_depth
+            genome,
+            contract=self.contract,
+            chunk_size=self.chunk_size,
+            deadline=self.deadline,
+            library_dir=self.library_dir if self.validation_library is None else None,
+            macro_resolver=macro_resolver(self.validation_library) if self.validation_library is not None else None,
+            max_inline_depth=self.max_inline_depth,
         )
+        module.microbatch_size = min(self.microbatch_size, max(1, self.max_activation_cells // max(1, cells)))
         module.training_groups = self.training_groups
         return module
 
@@ -702,6 +730,21 @@ def evaluate_spatial(module: SpatialNet, task: Task, *, split: str) -> dict[str,
     if not pairs:
         return {f"{split}_loss": math.inf}
     device = next(module.parameters(), torch.empty(0)).device
+    from versal.scoring import ScoreContext, pooled_metrics, with_shapes
+
+    training = [(encode_field(source, module.contract.input_shape)[0], *encode_field(target, module.contract.output_shape)) for source, target in task.support]
+    encoded = with_shapes(
+        EncodedTask(
+            (torch.stack([row[0] for row in training]), module.contract.input_descriptor),
+            (torch.stack([row[1] for row in training]), torch.stack([row[2] for row in training]), module.contract.output_descriptor),
+            None,
+            None,
+        ),
+        module.contract.input_shape,
+        module.contract.output_shape,
+    )
+    context = ScoreContext.fit(encoded)
+    evidence = []
     total, correct, loss_sum, exact = 0, 0.0, 0.0, 0
     for source, target in pairs:
         valid = int((~target.mask).sum()) if target.mask is not None else target.data.numel()
@@ -727,10 +770,19 @@ def evaluate_spatial(module: SpatialNet, task: Task, *, split: str) -> dict[str,
             accuracy, loss = split_metrics_from_raw(
                 raw, target_data.unsqueeze(0).to(device), mask.unsqueeze(0).to(device), contract.output_descriptor, Level0Encoder(contract.input_width)
             )
+        evidence.append(
+            context.bind_shapes(contract.input_shape, contract.output_shape).metrics(
+                raw, target_data.unsqueeze(0).to(device), mask.unsqueeze(0).to(device), data.unsqueeze(0).to(device), split=split
+            )
+        )
         correct += accuracy * valid
         loss_sum += loss * valid
         exact += int(accuracy >= 1.0)
+    quality = pooled_metrics(evidence, split=split)
+    if len(evidence) != len(pairs):
+        quality.update({f"{split}_quality": 0.0, f"{split}_quality_defined": 0.0, f"{split}_quality_status": 3.0})
     return {
+        **quality,
         f"{split}_accuracy": correct / max(1, total),
         f"{split}_loss": loss_sum / max(1, total),
         f"{split}_valid_cells": float(total),

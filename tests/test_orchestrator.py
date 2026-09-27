@@ -119,7 +119,21 @@ def test_cross_validation_failure_blocks_admission_but_keeps_report_candidate(tm
     setattr(
         orchestrator,
         "_fold_evaluator",
-        lambda _result: lambda _fold, _seed, _deadline: {"query_accuracy": 0.0, "query_loss": 1.0},
+        lambda _result: (
+            lambda _fold, _seed, _deadline: {
+                "query_accuracy": 0.0,
+                "query_loss": 1.0,
+                "query_score_stat_kind": 1.0,
+                "query_score_stat_classes": 2.0,
+                "query_score_stat_valid": 2.0,
+                "query_score_stat_actual_0": 1.0,
+                "query_score_stat_actual_1": 1.0,
+                "query_score_stat_predicted_0": 1.0,
+                "query_score_stat_predicted_1": 1.0,
+                "query_score_stat_tp_0": 0.0,
+                "query_score_stat_tp_1": 0.0,
+            }
+        ),
     )
 
     validated = orchestrator._cross_validate_result(result, xor_task)
@@ -961,6 +975,7 @@ def test_orchestrated_checkpoint_writes_artifacts_only_for_new_library_entries(t
     trial.scheduler = type("Scheduler", (), {"state_dict": lambda self: {"last": 0}})()
     trial.run_dir = tmp_path / "run"
     trial.task = None
+    trial.pending_task = None
     trial.rungs = [1]
     trial.skipped_rungs = []
 

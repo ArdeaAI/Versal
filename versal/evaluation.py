@@ -6,6 +6,7 @@ tensors. Dispatch on `value_type` lives entirely in the Icarus `loss_fn`/`Level0
 nothing here special-cases a rung.
 """
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
@@ -54,7 +55,13 @@ _CONTINUOUS_TOLERANCE = 0.1
 
 def encode(task: Task, encoder: Level0Encoder) -> EncodedTask:
     """Encode a whole task into cached, model-ready tensors (support + query)."""
-    return fit_query_target(encode_task(task, encoder))
+    from versal.scoring import with_shapes
+
+    encoded = fit_query_target(encode_task(task, encoder))
+    input_shape = tuple(max(pair[0].data.shape[dim] for pair in task.support) for dim in range(task.support[0][0].data.ndim))
+    output_shape = tuple(max(pair[1].data.shape[dim] for pair in task.support) for dim in range(task.support[0][1].data.ndim))
+    shaped = with_shapes(encoded, input_shape, output_shape)
+    return replace(shaped, support_shapes=tuple(tuple(pair[1].data.shape) for pair in task.support), query_shapes=tuple(tuple(pair[1].data.shape) for pair in task.query))
 
 
 def fit_query_target(encoded: EncodedTask) -> EncodedTask:
@@ -77,12 +84,7 @@ def fit_query_target(encoded: EncodedTask) -> EncodedTask:
         pad = width - target.shape[1]
         target = torch.cat([target, torch.zeros(target.shape[0], pad, dtype=target.dtype)], dim=1)
         mask = torch.cat([mask, torch.ones(target.shape[0], pad, dtype=torch.bool)], dim=1)
-    return EncodedTask(
-        support_input=encoded.support_input,
-        support_target=encoded.support_target,
-        query_input=encoded.query_input,
-        query_target=(target, mask, descriptor),
-    )
+    return replace(encoded, query_target=(target, mask, descriptor))
 
 
 def without_query(encoded: EncodedTask) -> EncodedTask:
@@ -93,12 +95,7 @@ def without_query(encoded: EncodedTask) -> EncodedTask:
     the resulting metric.
     """
 
-    return EncodedTask(
-        support_input=encoded.support_input,
-        support_target=encoded.support_target,
-        query_input=None,
-        query_target=None,
-    )
+    return replace(encoded, query_input=None, query_target=None)
 
 
 def input_width(encoded: EncodedSupport) -> int:
@@ -180,15 +177,26 @@ def evaluate(module: torch.nn.Module, encoded: EncodedTask, encoder: DecodingEnc
 
     if isinstance(encoded, StructuredGridEncoded):
         return evaluate_structured_grid(module, encoded, encoder)
+    from versal.scoring import ScoreContext
+
+    context = ScoreContext.fit(encoded)
+    metrics = {"query_accuracy": 0.0, "query_loss": float("inf")}
     with torch.no_grad():
-        support_accuracy, support_loss_value = _split_metrics(module, encoded.support_input, encoded.support_target, encoder)
-        if encoded.query_input is not None and encoded.query_target is not None:
-            query_accuracy, query_loss_value = _split_metrics(module, encoded.query_input, encoded.query_target, encoder)
-        else:
-            query_accuracy, query_loss_value = 0.0, float("inf")
-    return {
-        "support_accuracy": support_accuracy,
-        "support_loss": support_loss_value,
-        "query_accuracy": query_accuracy,
-        "query_loss": query_loss_value,
-    }
+        for split in ("support", "query"):
+            inputs, targets = getattr(encoded, f"{split}_input"), getattr(encoded, f"{split}_target")
+            if inputs is None or targets is None:
+                continue
+            x, _ = inputs
+            target, mask, descriptor = targets
+            raw = as_logits(module(x), descriptor, target_positions(target))
+            accuracy, loss = split_metrics_from_raw(raw, target, mask, descriptor, encoder)
+            metrics.update({f"{split}_accuracy": accuracy, f"{split}_loss": loss})
+            shapes = getattr(encoded, f"{split}_shapes", ())
+            exact = None
+            if context.kind == "exact" and shapes:
+                prediction = raw.argmax(dim=-1).reshape_as(target)
+                valid = torch.ones_like(target, dtype=torch.bool) if mask is None else ~mask
+                exact = ((prediction == target) | ~valid).reshape(len(target), -1).all(dim=1) & valid.reshape(len(target), -1).any(dim=1)
+                exact &= torch.tensor([shape == context.output_shape for shape in shapes], device=exact.device)
+            metrics.update(context.metrics(raw, target, mask, x, split=split, exact=exact))
+    return metrics

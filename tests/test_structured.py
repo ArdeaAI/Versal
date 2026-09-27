@@ -72,7 +72,8 @@ def test_structured_grid_reports_exact_shape_cells_and_baselines() -> None:
     assert metrics["query_task_exact"] == 1.0
     assert metrics["query_shape_accuracy"] == 1.0
     assert metrics["query_baseline_accuracy"] == 1.0
-    assert metrics["query_gain_over_baseline"] == 0.0
+    assert metrics["query_baseline_quality"] == 0.0  # a constant canvas has the wrong shape
+    assert metrics["query_gain_over_baseline"] == 1.0
 
 
 def test_singleton_channel_grid_preserves_padded_width_and_reports_denominators() -> None:

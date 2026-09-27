@@ -90,6 +90,7 @@ def _build_spatial(config: dict[str, Any]) -> Any:
         chunk_size=max(1, int(table.get("chunk_size", 32768))),
         max_expanded_edges=max(1, int(table.get("max_expanded_edges", 1_000_000))),
         max_activation_cells=max(1, int(table.get("max_activation_cells", 8_000_000))),
+        microbatch_size=max(1, int(table.get("microbatch_size", 8))),
     )
 
 

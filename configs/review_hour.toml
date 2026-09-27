@@ -1,0 +1,45 @@
+# User-run review: archive library/ and results/ before launching this profile.
+# The invocation stops search at 58 minutes, reserving 2 minutes for cooperative cleanup.
+extends = "canary.toml"
+
+[run]
+experiment = "orchestrated_review_hour"
+seed = 0
+
+[run.duration]
+max_seconds = 3600
+finalization_reserve_seconds = 120
+
+[schedule]
+rungs = "all"
+tasks_per_rung = 2
+
+[orchestrator]
+tasks = 36
+max_task_seconds = 90
+max_total_task_seconds = 90
+
+[orchestrator.direct]
+pop_size = 16
+
+[orchestrator.direct.train]
+steps = 40
+
+[orchestrator.spatial]
+pop_size = 16
+microbatch_size = 8
+
+[orchestrator.spatial.train]
+steps = 20
+
+[orchestrator.refine]
+budget_k = 24
+
+[evolution.train]
+steps = 20
+
+[evolution.composition]
+pop_size = 24
+
+[evolution.modules]
+pop_size = 32

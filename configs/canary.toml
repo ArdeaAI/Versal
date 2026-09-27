@@ -35,10 +35,10 @@ shuffle = true
 [orchestrator]
 tasks = 36
 search_policy = "interleaved"
-# Search uses dense support feedback, admission respects task-level semantics, and reporting is held out.
-search_metric = "support_accuracy"
-accept_metric = "support_task_appropriate"
-report_metric = "query_task_appropriate"
+# Contract-selected quality drives search and admission; reporting remains held out.
+search_metric = "support_quality"
+accept_metric = "support_quality"
+report_metric = "query_quality"
 blind_query = true
 accept_threshold = 0.95
 floor = 0.35
@@ -64,12 +64,12 @@ decompose_probe_seconds = 30
 decompose_leaf_cap = 64
 
   # Complete Boolean domains receive exhaustive support verification; other tasks must relearn
-  # reduced support folds. The real query remains blind in either case.
+  # reduced support folds pooled across all support rows. The real query remains blind.
   [orchestrator.cross_validation]
   enabled = true
   max_folds = 5
   min_folds = 2
-  pass_fraction = 0.5
+  policy_version = 2
   reserve_fraction = 0.15
   reserve_min_seconds = 5
   reserve_max_seconds = 60
@@ -220,6 +220,7 @@ recurrent = true
 
 [evolution]
 loop = "hierarchical"
+assessment_batch_size = 4
 pop_size = 64
 elitism = 1
 
@@ -369,10 +370,10 @@ elitism = 1
 
 # Scalar fitness trains champions; the objective vector drives Pareto selection.
 [fitness]
-components = ["bounded_negative_support_loss", "support_accuracy", "weight_robustness", "hidden_penalty", "complexity_penalty"]
+components = ["bounded_negative_support_loss", "support_quality", "weight_robustness", "hidden_penalty", "complexity_penalty"]
 w_bounded_negative_support_loss = 2.0
-w_support_accuracy = 1.0
+w_support_quality = 1.0
 w_weight_robustness = 0.5
 w_hidden_penalty = 0.05
 w_complexity_penalty = 0.01
-objectives = ["support_accuracy", "novelty", "weight_robustness", "connection_cost"]
+objectives = ["support_quality", "novelty", "weight_robustness", "connection_cost"]

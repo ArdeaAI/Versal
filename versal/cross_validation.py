@@ -1,8 +1,8 @@
-"""Bounded support-only validation for task-solution admission.
+"""
+Bounded support-only validation for task-solution admission.
 
-The evolutionary search still uses the task's full support split.  This gate asks a narrower,
-operational question afterward: can the selected representation be freshly fitted without one
-support example and predict that omitted example?  Query examples never enter fold construction.
+Fit each fold without its held-out support group, then pool predictions across all
+support rows under the contract scorer. Real query examples never enter these folds.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 import torch
 
-from versal.dataset.icarus import Axis, Task, TaskKind, ValueType
+from versal.dataset.icarus import Axis, Task, ValueType
 from versal.evolution.composition import CompositionGenome
 from versal.evolution.genome import Genome
 
@@ -32,6 +32,7 @@ class CrossValidationConfig:
     reserve_min_seconds: float = 5.0
     reserve_max_seconds: float = 60.0
     seed: int = 0
+    policy_version: int = 2
 
     @classmethod
     def from_table(cls, table: dict[str, Any] | None, *, seed: int = 0) -> "CrossValidationConfig":
@@ -45,6 +46,7 @@ class CrossValidationConfig:
             reserve_min_seconds=max(0.0, float(values.get("reserve_min_seconds", 5.0))),
             reserve_max_seconds=max(0.0, float(values.get("reserve_max_seconds", 60.0))),
             seed=int(values.get("seed", seed)),
+            policy_version=int(values.get("policy_version", 2)),
         )
         if not 0.0 <= config.pass_fraction < 1.0:
             raise ValueError("[orchestrator.cross_validation] pass_fraction must be in [0, 1)")
@@ -66,6 +68,8 @@ class CrossValidationResult:
     folds_completed: int = 0
     folds_passed: int = 0
     seconds: float = 0.0
+    quality: float = 0.0
+    quality_defined: bool = False
 
     @property
     def admits(self) -> bool:
@@ -78,6 +82,9 @@ class CrossValidationResult:
             "cv_folds_passed": float(self.folds_passed),
             "cv_pass_fraction": self.folds_passed / max(1, self.folds_completed),
             "cv_seconds": self.seconds,
+            "cv_quality": self.quality,
+            "cv_quality_defined": float(self.quality_defined),
+            "validation_policy_version": 2.0,
         }
 
 
@@ -92,7 +99,7 @@ def complete_boolean_support(task: Task) -> bool:
     nonfinite values, or contradictory labels. Cardinality is bounded by the observed
     row count before computing the size of the domain.
     """
-    if task.meta.kind is not TaskKind.MAP or not task.support:
+    if not task.support:
         return False
     first_input, first_target = task.support[0]
     # Spatial/temporal axes admit other resolutions or lengths. Enumerating one observed
@@ -136,43 +143,67 @@ class SupportCrossValidator:
         self.config = config
         self.accept_threshold = accept_threshold
 
-    def _fold_indices(self, task: Task) -> list[int]:
-        indices = list(range(len(task.support)))
-        if len(indices) <= self.config.max_folds:
-            return indices
-        salt = f"{self.config.seed}:{task.meta.rung}:{task.meta.name}"
-        indices.sort(key=lambda index: hashlib.sha1(f"{salt}:{index}".encode()).digest())
-        return sorted(indices[: self.config.max_folds])
+    def _fold_indices(self, task: Task) -> list[list[int]]:
+        from versal.provenance import example_fingerprint
+
+        groups: dict[str, list[int]] = {}
+        for index, pair in enumerate(task.support):
+            target = pair[1]
+            scalar_class = target.data.numel() == 1 and target.value_type in {ValueType.BINARY, ValueType.CATEGORICAL, ValueType.ORDINAL}
+            label = str(int(target.data.item())) if scalar_class else "all"
+            groups.setdefault(label, []).append(index)
+        folds: list[list[int]] = [[] for _ in range(min(len(task.support), self.config.max_folds))]
+        cursor = 0
+        for label in sorted(groups):
+            indices = sorted(groups[label], key=lambda i: hashlib.sha256(f"{self.config.seed}:{example_fingerprint(task.support[i])}".encode()).digest())
+            for index in indices:
+                folds[cursor % len(folds)].append(index)
+                cursor += 1
+        return [sorted(fold) for fold in folds if fold]
 
     def run(self, task: Task, evaluate_fold: FoldEvaluator, *, deadline: float | None) -> CrossValidationResult:
+        from versal.scoring import pooled_metrics
+        from versal.utils.deadline import expired
+
         if not self.config.enabled:
             return CrossValidationResult("disabled")
         if complete_boolean_support(task):
             return CrossValidationResult("exhaustive")
-        indices = self._fold_indices(task)
-        if len(task.support) < 2 or len(indices) < self.config.min_folds:
-            return CrossValidationResult("not_applicable", folds_planned=len(indices))
+        folds = self._fold_indices(task)
+        if len(task.support) < 2 or len(folds) < self.config.min_folds:
+            return CrossValidationResult("inconclusive", folds_planned=len(folds))
         started = time.perf_counter()
         completed = passed = 0
-        for fold_index in indices:
-            if deadline is not None and time.perf_counter() >= deadline:
-                return CrossValidationResult("inconclusive", len(indices), completed, passed, time.perf_counter() - started)
-            fold = Task(task.meta, [pair for index, pair in enumerate(task.support) if index != fold_index], [task.support[fold_index]])
-            seed = self._fold_seed(task, fold_index)
+        evidence: list[dict[str, float]] = []
+        for held_out in folds:
+            if expired(deadline):
+                return CrossValidationResult("inconclusive", len(folds), completed, passed, time.perf_counter() - started)
+            indices = set(held_out)
+            fold = Task(task.meta, [pair for index, pair in enumerate(task.support) if index not in indices], [task.support[index] for index in held_out])
+            seed = self._fold_seed(task, held_out[0])
             try:
                 metrics = evaluate_fold(fold, seed, deadline)
             except TimeoutError:
-                return CrossValidationResult("inconclusive", len(indices), completed, passed, time.perf_counter() - started)
-            value = self._task_appropriate_value(metrics)
-            if value is None:
-                return CrossValidationResult("inconclusive", len(indices), completed, passed, time.perf_counter() - started)
+                return CrossValidationResult("inconclusive", len(folds), completed, passed, time.perf_counter() - started)
+            if not metrics or expired(deadline):
+                return CrossValidationResult("inconclusive", len(folds), completed, passed, time.perf_counter() - started)
             completed += 1
-            passed += int(value >= self.accept_threshold)
-        status = "passed" if completed >= self.config.min_folds and passed / completed > self.config.pass_fraction else "failed"
-        return CrossValidationResult(status, len(indices), completed, passed, time.perf_counter() - started)
+            evidence.append(metrics)
+            value = metrics.get("query_quality", self._task_appropriate_value(metrics))
+            passed += int(value is not None and value >= self.accept_threshold)
+        pooled = pooled_metrics(evidence)
+        if self.config.policy_version < 2:
+            quality = passed / max(1, completed)
+            return CrossValidationResult("passed" if quality > self.config.pass_fraction else "failed", len(folds), completed, passed, time.perf_counter() - started, quality, True)
+        quality = pooled.get("query_quality", 0.0)
+        defined = bool(pooled.get("query_quality_defined", 0))
+        status = ("passed" if quality >= self.accept_threshold else "failed") if defined else "inconclusive"
+        return CrossValidationResult(status, len(folds), completed, passed, time.perf_counter() - started, quality, defined)
 
     def _fold_seed(self, task: Task, fold_index: int) -> int:
-        digest = hashlib.sha256(f"{self.config.seed}:{task.meta.rung}:{task.meta.name}:{fold_index}".encode()).digest()
+        from versal.provenance import training_fingerprints
+
+        digest = hashlib.sha256(f"{self.config.seed}:{training_fingerprints(task.support)}:{fold_index}".encode()).digest()
         return int.from_bytes(digest[:8], "big")
 
     @staticmethod

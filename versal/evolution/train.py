@@ -48,6 +48,25 @@ def _trainable_parameters(module: torch.nn.Module) -> list[torch.nn.Parameter]:
     return [parameter for parameter in module.parameters() if parameter.requires_grad]
 
 
+def _backward_support(module: torch.nn.Module, encoded: EncodedTask, deadline: float | None) -> bool:
+    """
+    Accumulate a complete support gradient without retaining every microbatch graph.
+    """
+    batches = getattr(module, "training_loss_batches", None)
+    losses = batches(encoded) if batches is not None else [support_loss(module, encoded)]
+    any_gradient = False
+    try:
+        for loss in losses:
+            if expired(deadline) or not bool(torch.isfinite(loss)):
+                return False
+            if loss.requires_grad:
+                loss.backward()
+                any_gradient = True
+    except TimeoutError:
+        return False
+    return any_gradient and not expired(deadline)
+
+
 @TRAIN.register("none")
 def no_train(genome: Genome, module: SubstrateModule, encoded: EncodedTask, *, rng: random.Random, **_params: object) -> tuple[Genome, SubstrateModule]:
     return genome, module
@@ -78,13 +97,8 @@ def gradient(
         if expired(deadline):
             break
         optimizer.zero_grad()
-        loss = support_loss(module, encoded)
-        # Stop on no-grad (frozen params) OR a non-finite loss: Adam does not filter NaN/Inf grads,
-        # so stepping on them would silently corrupt every weight in the candidate.
-        if expired(deadline) or not loss.requires_grad or not torch.isfinite(loss):
-            break
-        loss.backward()
-        if expired(deadline):
+        if not _backward_support(module, encoded, deadline):
+            optimizer.zero_grad()
             break
         optimizer.step()
         module.optimizer_steps += 1
@@ -142,11 +156,8 @@ def gradient_scheduled(
         for group in optimizer.param_groups:
             group["lr"] = step_lr
         optimizer.zero_grad()
-        loss = support_loss(module, encoded)
-        if expired(deadline) or not loss.requires_grad or not torch.isfinite(loss):
-            break
-        loss.backward()
-        if expired(deadline):
+        if not _backward_support(module, encoded, deadline):
+            optimizer.zero_grad()
             break
         optimizer.step()
         module.optimizer_steps += 1

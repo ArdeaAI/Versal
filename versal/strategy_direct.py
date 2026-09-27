@@ -3,8 +3,8 @@
 import math
 from dataclasses import dataclass
 
-from versal.dataset.icarus import Level0Encoder, Task, encode_task, model_output_features, support_loader
-from versal.evaluation import fit_query_target, input_width, output_features, without_query
+from versal.dataset.icarus import Axis, Level0Encoder, Task, model_output_features, support_loader
+from versal.evaluation import encode, input_width, output_features, without_query
 from versal.evolution.evolver import Assessed, Evolver, TaskAdapter
 from versal.evolution.genome import Genome, InnovationTracker, genome_to_dict
 from versal.evolution.loop import CompTaskSpec
@@ -36,6 +36,14 @@ class DirectStrategy:
         support_input, support_output = support_loader(task)
         n_inputs = math.prod(int(dim) for dim in support_input.data.shape[1:])
         positions = math.prod(int(dim) for dim in support_output.data.shape[1:])
+        time_steps = 1
+        if has_time_axis(support_input.descriptor):
+            from versal.temporal import step_features
+
+            n_inputs = step_features(support_input)
+            time_steps = int(support_input.data.shape[support_input.descriptor.axes.index(Axis.TIME) + 1])
+            if has_time_axis(support_output.descriptor):
+                positions //= time_steps
         n_outputs = model_output_features(support_output.descriptor, positions)
         if self.max_flat_outputs != "adaptive" and 0 < int(self.max_flat_outputs) < n_outputs:
             limit = int(self.max_flat_outputs)
@@ -74,6 +82,8 @@ class DirectStrategy:
         candidate_bytes = init.nodes * 32 + init.edges * 64 + decoded_cells * 5
         population = max(1, self.evolver.pop_size)
         trainers = population if self.evolver.execution_mode.startswith("population_") else max(1, self.evolver.assess_workers)
+        if runtime.search_lineage is not None:
+            trainers = min(trainers, self.evolver.assessment_batch_size)
         optimizer_bytes = decoded_cells * 12 * trainers
         examples = int(support_input.data.shape[0])
         footprint = StageFootprint(
@@ -82,9 +92,9 @@ class DirectStrategy:
             candidate_bytes=candidate_bytes,
             population_size=population,
             optimizer_bytes=optimizer_bytes,
-            activation_bytes=examples * init.nodes * 4 * trainers,
+            activation_bytes=examples * time_steps * init.nodes * 4 * trainers,
             transfer_bytes=(init.nodes * 32 + init.edges * 64) * trainers if self.evolver.assess_workers > 1 else 0,
-            work_operations=examples * max(1, init.edges),
+            work_operations=examples * time_steps * max(1, init.edges),
             detail=f"{init.nodes} initial nodes, {init.edges} initial edges, {decoded_cells} decoded GraphNet cells",
         )
         decision = runtime.loop.resource_policy.assess_stage(footprint)
@@ -108,7 +118,7 @@ class DirectStrategy:
 
             encoded = encode_structured_grid(task, encoder, include_query=include_query)
         if encoded is None:
-            encoded = fit_query_target(encode_task(task, encoder))
+            encoded = encode(task, encoder)
             if not include_query:
                 encoded = without_query(encoded)
         elif not include_query:

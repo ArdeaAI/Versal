@@ -45,6 +45,14 @@ def negative_query_loss(genome: Genome, metrics: dict[str, float]) -> float:
     return -float(metrics.get("query_loss", 0.0))
 
 
+@FITNESS.register("support_quality")
+def support_quality(genome: Genome, metrics: dict[str, float]) -> float:
+    """
+    Contract-selected quality; literal accuracy remains an independent diagnostic.
+    """
+    return float(metrics.get("support_quality", 0.0))
+
+
 @FITNESS.register("support_accuracy")
 def support_accuracy(genome: Genome, metrics: dict[str, float]) -> float:
     # Rewards fitting the training set, which structure (hidden nodes) can improve even when the
@@ -134,6 +142,8 @@ def connection_cost(genome: Genome, metrics: dict[str, float]) -> float:
     # exist and share a length (the coordinate_distance incomparability rule); unmeasurable edges
     # cost 1.0, so a coordinate-free genome degrades to exactly -edge_count and mixed genomes stay
     # smooth as geometry appears. getattr keeps CompositionGenome (no coordinate field) safe.
+    if metrics.get("complexity_policy_version", 0) >= 2:
+        return -float(metrics["expanded_complexity"])
     total = 0.0
     for connection in genome.enabled_connections():
         source = getattr(genome.nodes[connection.in_id], "coordinate", None)
@@ -155,21 +165,22 @@ def connection_cost(genome: Genome, metrics: dict[str, float]) -> float:
 def stamp_complexity_metrics(genome: Any, metrics: dict[str, float], library: Any | None) -> None:
     """Attach local and recursively expanded topology costs before fitness/Pareto scoring."""
 
+    from versal.evolution.composition import comp_to_dict
+    from versal.evolution.genome import genome_to_dict
+    from versal.library import COMPOSITION, MODULE, expanded_payload_complexity, payload_parameter_count, scalar_shell_complexity
+    from versal.scoring import COMPLEXITY_VERSION
+
+    kind, payload = (MODULE, genome_to_dict(genome)) if isinstance(genome, Genome) else (COMPOSITION, comp_to_dict(genome))
     shell = int(genome.complexity())
-    expanded = shell
-    if library is not None:
-        from versal.library import COMPOSITION, MODULE, expanded_payload_complexity
-
-        if isinstance(genome, Genome):
-            from versal.evolution.genome import genome_to_dict
-
-            expanded = expanded_payload_complexity(MODULE, genome_to_dict(genome), library)
-        else:
-            from versal.evolution.composition import comp_to_dict
-
-            expanded = expanded_payload_complexity(COMPOSITION, comp_to_dict(genome), library)
-    metrics["shell_complexity"] = float(shell)
-    metrics["expanded_complexity"] = float(expanded)
+    expanded = expanded_payload_complexity(kind, payload, library) if library is not None else scalar_shell_complexity(kind, payload)
+    legacy = expanded_payload_complexity(kind, payload, library, legacy=True) if library is not None else shell
+    metrics.update(
+        shell_complexity=float(shell),
+        expanded_complexity=float(expanded),
+        legacy_expanded_complexity=float(legacy),
+        unique_parameters=float(payload_parameter_count(kind, payload, library)),
+        complexity_policy_version=float(COMPLEXITY_VERSION),
+    )
 
 
 @dataclass
