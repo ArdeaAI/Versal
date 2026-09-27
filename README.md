@@ -100,6 +100,8 @@ During an interactive run, press **Escape** to request a cooperative stop. Versa
 current safe optimizer or generation boundary, restores the terminal, records status `stopped`, and
 writes the checkpoint needed by `--resume`. The first Ctrl-C requests the same cooperative save, including redirected runs. A second Ctrl-C forces exit with status 130. Assessment workers leave signal handling to the main process.
 
+On macOS, runs prevent idle system sleep by default, including while saving and shutting down. The display can still sleep. To opt out for one invocation, use `uv run app --config configs/review_hour.toml --caffeinate=false`. Resumed runs default to enabled again. This option is ignored on other platforms and does not override deliberate sleep or closing the laptop lid.
+
 ## Run profiles
 
 The checked-in profiles inherit the canary method and override explicit scale or hardware choices.
@@ -122,7 +124,7 @@ The brute profile is intentionally easy to retarget through `schedule.rungs`. Re
 reuse exact hits, refine stored structures, seed searches from stepping stones, and build deeper
 compositions instead of restarting from an empty search state.
 
-The scoring policy and the next user-run review are described in [REVIEW_RUN.md](REVIEW_RUN.md). Literal accuracy remains in the output; contract quality now controls search and admission. New checkpoints and large library entries use checksummed typed-array sidecars, so archive complete directories rather than JSON files alone. Historical JSON and gzip snapshots remain readable.
+Literal accuracy remains in the output; contract quality now controls search and admission. New checkpoints and large library entries use checksummed typed-array sidecars, so archive complete directories rather than JSON files alone. Historical JSON and gzip snapshots remain readable.
 
 ## XOR reproducibility
 

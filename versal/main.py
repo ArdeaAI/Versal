@@ -6,6 +6,7 @@ from typing import Any
 
 from versal.library import LibraryIntegrityError
 from versal.trials.orchestrated_trial import OrchestratedTrial
+from versal.utils.caffeinate import keep_awake
 from versal.utils.config import Config
 from versal.utils.logging import Logger
 from versal.utils.pipelines import VALID_MACHINE_ENVS, Pipeline
@@ -73,6 +74,17 @@ def load_run_config(config_path: str | None, resume: str | None) -> Config:
     return Config(conf_path=config_path)
 
 
+def _parse_bool(value: str) -> bool:
+    """
+    Parse explicit CLI booleans without treating the string "false" as truthy.
+    """
+
+    normalized = value.lower()
+    if normalized not in {"true", "false"}:
+        raise argparse.ArgumentTypeError("expected true or false")
+    return normalized == "true"
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Versal: the orchestrated overmind evolver on the Icarus ladder.")
     parser.add_argument("--config", type=str, default=None, help="Path to a run config (defaults to configs/smoke.toml).")
@@ -85,6 +97,15 @@ def main() -> None:
     clearml.add_argument("--no-clearml", dest="clearml", action="store_false", help="Disable ClearML telemetry for this run.")
     parser.set_defaults(clearml=None)
     parser.add_argument("--verbose", action="store_true", help="Keep individual stage messages and operational diagnostics in the console history.")
+    parser.add_argument(
+        "--caffeinate",
+        type=_parse_bool,
+        nargs="?",
+        const=True,
+        default=True,
+        metavar="true|false",
+        help="Prevent idle system sleep on macOS (default: true; ignored on other platforms). Use --caffeinate=false to disable.",
+    )
     args = parser.parse_args()
     Logger.configure(verbose=args.verbose)
 
@@ -104,23 +125,23 @@ def main() -> None:
 
     with EscapeShutdown(lambda: BOARD.event("Stop requested · saving at the next safe boundary · Ctrl-C again forces exit")):
         try:
-            configure_precision(config.current)
-            configure_assess_pool(config.current)
-            logger = Logger.get_logger()
-            pipe = Pipeline(config.current, load_data=False)
-            logger.debug("pipeline: %s", pipe.get_pipeline_info())
-            pipe.add_trial(OrchestratedTrial)
-            pipe.run_task()
-            close_assess_pools()
+            with keep_awake(enabled=args.caffeinate):
+                try:
+                    configure_precision(config.current)
+                    configure_assess_pool(config.current)
+                    logger = Logger.get_logger()
+                    pipe = Pipeline(config.current, load_data=False)
+                    logger.debug("pipeline: %s", pipe.get_pipeline_info())
+                    pipe.add_trial(OrchestratedTrial)
+                    pipe.run_task()
+                    close_assess_pools()
+                except BaseException:
+                    close_assess_pools(force=True)
+                    raise
         except ForcedShutdown:
-            close_assess_pools(force=True)
             raise SystemExit(130) from None
         except LibraryIntegrityError as error:
-            close_assess_pools(force=True)
             raise SystemExit(str(error)) from None
-        except BaseException:
-            close_assess_pools(force=True)
-            raise
 
 
 if __name__ == "__main__":
