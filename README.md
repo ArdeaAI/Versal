@@ -124,7 +124,9 @@ The brute profile is intentionally easy to retarget through `schedule.rungs`. Re
 reuse exact hits, refine stored structures, seed searches from stepping stones, and build deeper
 compositions instead of restarting from an empty search state.
 
-Literal accuracy remains in the output; contract quality now controls search and admission. New checkpoints and large library entries use checksummed typed-array sidecars, so archive complete directories rather than JSON files alone. Historical JSON and gzip snapshots remain readable.
+Literal accuracy remains in the output; contract quality controls search and admission. Reports distinguish evaluated queries from defined quality, group scores by metric and policy version, and record completed work for each strategy. Task lifecycle timings include state saving and cleanup; strategy detail is a breakdown of that work, not additional time.
+
+New checkpoints, search snapshots, and large library entries use ordinary JSON metadata plus checksummed, compressed NumPy `.npz` sidecars. Each sidecar contains only standard `.npy` numeric arrays, readable with `numpy.load(path, allow_pickle=False)`. JSON array references name the member and its restored container (`list`, `array:<typecode>`, `bytes`, `ndarray`, or `scalar`); legacy encoded payloads use the `base64` container hint only when restoring their existing application dictionary. Schema version 2 describes these metadata references, not a new binary format. Archive complete directories rather than JSON files alone. Historical JSON, gzip, and version-one embedded-manifest snapshots remain readable.
 
 ## XOR reproducibility
 

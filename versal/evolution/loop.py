@@ -21,6 +21,7 @@ from typing import Any, Callable, cast
 
 from versal.dataset.icarus import Level0Encoder
 from versal.evaluation import evaluate
+from versal.evaluation_evidence import evaluation_valid, fitness_order
 from versal.evolution.composition import (
     AssemblyContext,
     CompMutationContext,
@@ -155,7 +156,7 @@ def assess_composition_pure(
         net = assemble(comp, ctx, spec.n_inputs)
     except CompositionAssemblyError as error:
         logger.debug("composition floored at assembly: %s", error)
-        return AssessedComposition(comp=comp, metrics={}, fitness=FLOOR_FITNESS, net=None)
+        return AssessedComposition(comp=comp, metrics={"decode_failed": 1.0}, fitness=FLOOR_FITNESS, net=None)
     if train:
         # writeback=False: the op returns the SAME comp/net; glue lands on the comp genes here and
         # module weights flow via the champion policy (in _module_writeback), not the flat writeback.
@@ -278,6 +279,7 @@ class HierarchicalLoop:
     library: ModuleLibrary | None = None
     # Set only around post-solve composition refinement.
     topology_tabu: Any | None = None
+    work_resource_refusals: int = 0
     work_evaluations: int = 0
     work_optimizer_steps: int = 0
 
@@ -304,6 +306,17 @@ class HierarchicalLoop:
             population_multiplicity=population_multiplicity,
             concurrent_trainers=concurrent_trainers,
         )
+
+    def allow_composition_glue(self, values: int) -> bool:
+        """
+        Check cancellation and candidate allocation before creating parameter buffers.
+        """
+        if self.evolver.deadline_exceeded is not None and self.evolver.deadline_exceeded():
+            return False
+        accepted = self.assess_glue_resources(values, stage="composition_candidate", population_multiplicity=self.comp_pop_size).accepted
+        if not accepted:
+            self.work_resource_refusals += 1
+        return accepted
 
     # state
 
@@ -461,7 +474,7 @@ class HierarchicalLoop:
     def _attribute(self, assessed: list[AssessedComposition], state: HierarchicalState) -> None:
         per_ref: dict[str, list[float]] = {}
         for item in assessed:
-            if item.fitness <= FLOOR_FITNESS:
+            if not evaluation_valid(item.metrics):
                 continue
             for ref in set(item.comp.refs()):
                 per_ref.setdefault(ref, []).append(item.fitness)
@@ -499,8 +512,8 @@ class HierarchicalLoop:
         live-module weights back, so one bad gradient run cannot shred a shared module."""
         if self.writeback_mode != "champion":
             return
-        best = max(assessed, key=lambda item: item.fitness)
-        if best.fitness <= FLOOR_FITNESS:
+        best = max(assessed, key=fitness_order)
+        if not evaluation_valid(best.metrics):
             return
         if best.live_writebacks is not None:
             for ref, updated in best.live_writebacks.items():
@@ -654,7 +667,8 @@ class HierarchicalLoop:
         """
         Select and breed the usual generation before bounded assessment batches.
         """
-        ordered = sorted(assessed, key=lambda item: item.fitness, reverse=True)
+        assessed = [item for item in assessed if evaluation_valid(item.metrics)] or assessed
+        ordered = sorted(assessed, key=fitness_order, reverse=True)
         # Elites keep their genes but are RE-EVALUATED (no gradient, no drift): their live refs
         # resolve against modules that moved since last generation, so cached fitness goes stale.
         # Repair dead live refs FIRST: module species die during advance_modules, and an elite
@@ -676,6 +690,7 @@ class HierarchicalLoop:
                 glue_rank=self.glue_rank,
                 glue_rank_threshold=self.glue_rank_threshold,
                 glue_storage=self.glue_storage,
+                allow_glue=self.allow_composition_glue,
             )
             for k in range(n_offspring):
                 child: CompositionGenome | None = None
@@ -754,7 +769,7 @@ class HierarchicalLoop:
             self.topology_tabu.commit()
         self._attribute(assessed, state)
         self._module_writeback(assessed, state)
-        best = max(assessed, key=lambda item: item.fitness)
+        best = max(assessed, key=fitness_order)
         self._restore_champion_net(best, spec, state)
 
         for generation in range(budget):
@@ -767,9 +782,9 @@ class HierarchicalLoop:
                 break
             self._attribute(assessed, state)
             self._module_writeback(assessed, state)
-            generation_best = max(assessed, key=lambda item: item.fitness)
+            generation_best = max(assessed, key=fitness_order)
             self._restore_champion_net(generation_best, spec, state)
-            if generation_best.fitness > best.fitness:
+            if fitness_order(generation_best) > fitness_order(best):
                 best = generation_best
             if on_generation is not None:
                 mean = sum(item.fitness for item in assessed) / len(assessed)

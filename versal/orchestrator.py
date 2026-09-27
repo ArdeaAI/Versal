@@ -17,6 +17,7 @@ from versal.cross_validation import CrossValidationConfig, SupportCrossValidator
 from versal.dataset.icarus import Level0Encoder, Task
 from versal.decompose import Subtask, build_decomposers
 from versal.evaluation import encode, without_query
+from versal.evaluation_evidence import evaluation_valid
 from versal.evolution.composition import BIAS_REF, CompEdgeGene, CompNodeGene, CompNodeKind, CompositionGenome, GlueValues, IndexRun, PortMap, comp_from_dict, comp_to_dict
 from versal.evolution.evolver import EvolverState
 from versal.evolution.genome import Genome, InnovationTracker, genome_from_dict, genome_to_dict
@@ -35,10 +36,12 @@ from versal.library import (
     task_io,
 )
 from versal.orchestrator_types import Attempt, RefinementRank, Solution, StallDetector, attempts_from_dicts, attempts_to_dicts, refinement_improves
+from versal.quality_reporting import quality_evidence
 from versal.strategy import StrategyResult, StrategyRuntime, build_strategies
 from versal.substrate import decode_module, decode_recurrent
 from versal.temporal import temporal_adapter
 from versal.topology import TopologyTabuSession, TopologyTabuStore, refinement_context, refinement_lineage_root, same_topology, task_content_fingerprint, topology_record
+from versal.utils.lifecycle import Lifecycle, measured
 from versal.utils.logging import Logger
 from versal.utils.resources import format_bytes
 from versal.utils.runtime_display import NULL_DISPLAY
@@ -123,7 +126,10 @@ def _task_metrics(metrics: dict[str, float]) -> dict[str, float]:
         key: float(value)
         for key, value in metrics.items()
         if key.startswith(("support_", "query_"))
-        and (key.endswith(_TASK_METRIC_SUFFIXES) or any(term in key for term in ("quality", "precision", "recall", "coverage", "macro_f1", "normalized_mse", "baseline_kind")))
+        and (
+            key.endswith(_TASK_METRIC_SUFFIXES)
+            or any(term in key for term in ("quality", "precision", "recall", "coverage", "macro_f1", "normalized_mse", "baseline_kind", "score_stat_kind"))
+        )
         and math.isfinite(float(value))
     }
 
@@ -316,6 +322,10 @@ class Orchestrator:
         previous_display_depth = getattr(self, "_display_depth", 0)
         now = time.perf_counter()
         if depth == 0:
+            self.lifecycle = Lifecycle()
+        if not hasattr(self, "lifecycle"):
+            self.lifecycle = Lifecycle()
+        if depth == 0:
             self._total_task_deadline: float | None = (now + self.max_total_task_seconds) if self.max_total_task_seconds > 0 else None
         self._solve_started: float | None = now
         self._active_stages: dict[str, float] | None = {}
@@ -334,8 +344,11 @@ class Orchestrator:
         self.library.training_fingerprints = training_fingerprints(task.support)
         self.library.record_training(self.library.training_fingerprints)
         try:
-            return self._solve_timed(task, depth)
+            with self.lifecycle.measure("orchestration"):
+                return self._solve_timed(task, depth)
         finally:
+            if depth == 0 and self.attempts and self.attempts[-1].depth == 0:
+                self.attempts[-1].lifecycle_seconds = dict(self.lifecycle.seconds)
             self.library.training_fingerprints = previous_training
             self._solve_started, self._active_stages, self._solve_deadline, self._task_deadline = previous_timing
             self._display_depth = previous_display_depth
@@ -355,8 +368,9 @@ class Orchestrator:
             return self._record_shutdown(task, depth)
         if self._total_deadline_exceeded():
             return self._record_total_timeout(task, depth)
-        spec = comp_task_spec(task, include_query=not self.blind_query, structured_grid=self.structured_grid)
-        report_spec = comp_task_spec(task, structured_grid=self.structured_grid) if self.blind_query else spec
+        with self.lifecycle.measure("encoding"):
+            spec = comp_task_spec(task, include_query=not self.blind_query, structured_grid=self.structured_grid)
+            report_spec = comp_task_spec(task, structured_grid=self.structured_grid) if self.blind_query else spec
         name = task.meta.name
 
         self.display.stage_started("lookup")
@@ -484,6 +498,7 @@ class Orchestrator:
         logger.debug("orchestrator gave up on %s at depth %d (best %s=%.3f via %s)", name, depth, self.search_metric, result.metric, result.strategy)
         return None
 
+    @measured("held_out")
     def _attach_report_metrics(self, result: StrategyResult, task: Task, report_spec: CompTaskSpec) -> StrategyResult:
         """Evaluate the selected support-search payload once on held-out query data."""
 
@@ -552,6 +567,7 @@ class Orchestrator:
                 evolver.deadline = previous_deadline
                 evolver.deadline_exceeded = previous_callback
 
+    @measured("validation")
     def _cross_validate_result(self, result: StrategyResult, task: Task) -> StrategyResult:
         """Attach support-fold evidence to a provisional executable solution exactly once."""
 
@@ -843,6 +859,7 @@ class Orchestrator:
             deadline=getattr(self, "_solve_deadline", None),
         )
 
+    @measured("search")
     def _evolve(
         self, task: Task, spec: CompTaskSpec, budget: int, seed_comps: list[CompositionGenome] | None = None, seed_entries: list[LibraryEntry] | None = None
     ) -> StrategyResult:
@@ -1350,6 +1367,8 @@ class Orchestrator:
         chipped, not wallpapered. Free
         synergies: stones enter module-pool absorption and the comp ref catalog through `query`,
         and become router vertices at sync (immature circuits in the overmind, by design)."""
+        if not result.has_admissible_champion:
+            return None
         candidate = self._candidate_rank(result)
         if candidate is None or not math.isfinite(result.metric) or result.metric < self.wall_min_metric:
             return None
@@ -1407,6 +1426,7 @@ class Orchestrator:
 
     # ladder steps
 
+    @measured("lookup")
     def _lookup(self, task: Task, spec: CompTaskSpec) -> Solution | None:
         io = self._io_of(task, spec)
         from versal.field import field_contract
@@ -1492,6 +1512,7 @@ class Orchestrator:
             )
         return None
 
+    @measured("cleanup")
     def finish_root_task(self, attempt: Attempt | None) -> list[str]:
         """
         Advance lifecycle state after a durable root task and annotate its operational record.
@@ -1762,7 +1783,7 @@ class Orchestrator:
     def _consider_parent_field_result(self, result: StrategyResult, *, depth: int) -> None:
         """Remember the strongest verified field champion independently of ladder ranking."""
 
-        if depth != 0 or result.field_template is None or result.champion_genome is None or not math.isfinite(result.metric):
+        if depth != 0 or result.field_template is None or result.champion_genome is None or not evaluation_valid(result.champion_metrics) or not math.isfinite(result.metric):
             return
         incumbent = getattr(self, "_best_parent_field_result", None)
         candidate_rank = (
@@ -2150,6 +2171,8 @@ class Orchestrator:
 
     def _metric(self, item: Any) -> float:
         metrics = item.metrics
+        if not evaluation_valid(metrics):
+            return -math.inf
         if self.search_metric == "support_task_appropriate":
             return float(metrics.get("support_task_exact", metrics.get("support_accuracy", 0.0)))
         if self.search_metric == "query_task_appropriate":
@@ -2172,6 +2195,8 @@ class Orchestrator:
         return float(metrics.get(self.accept_metric, 0.0))
 
     def _accepts_metrics(self, metrics: dict[str, float]) -> bool:
+        if not evaluation_valid(metrics):
+            return False
         if self.accept_metric.endswith("_quality"):
             if not metrics.get(self.accept_metric + "_defined", 0) or not math.isfinite(metrics.get(self.accept_metric.removesuffix("quality") + "loss", 0)):
                 return False
@@ -2295,6 +2320,13 @@ class Orchestrator:
             report_metric=None if suppress_query else self._result_report_value(quality_result),
             report_strategy=quality_result.strategy if quality_result.has_report_candidate else None,
             report_representation=(quality_result.representation or quality_result.strategy) if quality_result.has_report_candidate else None,
+            quality={
+                "support": quality_evidence(quality_result.report_candidate_metrics or quality_result.champion_metrics, "support", self.search_metric),
+                "query": quality_evidence(
+                    {} if suppress_query else quality_result.report_metrics if self.blind_query else quality_result.champion_metrics, "query", self.report_metric
+                ),
+            },
+            strategy_evidence=dict(result.strategy_evidence),
             task_metrics=_task_metrics_of(quality_result),
             support_accuracy=support,
             query_accuracy=query,

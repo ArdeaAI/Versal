@@ -211,4 +211,7 @@ class FitnessAggregator:
     def __call__(self, genome: Any, metrics: dict[str, float]) -> float:
         total = sum(weight * component(genome, metrics) for component, weight in self.components)
         # Non-finite phenotypes must not enter speciation's share arithmetic.
-        return total if math.isfinite(total) else -1e9
+        if not math.isfinite(total):
+            metrics["evaluation_failed"] = 1.0
+            return -1e9
+        return total

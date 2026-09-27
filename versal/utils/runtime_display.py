@@ -16,6 +16,7 @@ from rich.table import Table
 from rich.text import Text
 from rich.tree import Tree
 
+from versal.quality_reporting import quality_evidence
 from versal.utils.status import BOARD, activity_text
 
 STAGES: dict[str, tuple[str, str]] = {
@@ -204,33 +205,42 @@ class RuntimeDisplay:
             required = f" · requires {threshold:.4f}" if threshold is not None else ""
             grid.add_row("Live router support", f"{strategy_metrics['router_score']:.4f}")
             grid.add_row("Distilled candidate support", f"{strategy_metrics['distilled_score']:.4f}{required}")
+        task_metrics = getattr(attempt, "task_metrics", None) or {}
+        for split, label, color in (("support", "SUPPORT QUALITY", "bright_cyan"), ("query", "HELD-OUT QUALITY", "bright_magenta")):
+            if split not in (getattr(attempt, "quality", None) or {}) and f"{split}_quality" not in task_metrics:
+                continue
+            evidence = (getattr(attempt, "quality", None) or {}).get(split) or quality_evidence(task_metrics, split)
+            if evidence["value"] is not None:
+                detail = Text(f"{evidence['value']:.4f}", style="bold yellow")
+                detail.append(f" · {evidence['name']} · {evidence['status'].replace('_', ' ')}", style=color)
+                if evidence.get("baseline") is not None:
+                    detail.append(f" · baseline {evidence['baseline']:.4f} · gain {evidence['gain_over_baseline']:+.4f}", style=color)
+            else:
+                detail = Text(f"N/A · {evidence['status'].replace('_', ' ')}", style=color)
+            grid.add_row(Text(label, style=f"bold {color}"), detail)
+        has_quality = bool(getattr(attempt, "quality", None)) or "support_quality" in task_metrics or "query_quality" in task_metrics
+        support_style = "dim" if has_quality else "bold bright_cyan"
+        query_style = "dim" if has_quality else "bold bright_magenta"
         grid.add_row(
-            Text("SELECTED SUPPORT ACCURACY" if solved else "BEST REPORTABLE SUPPORT ACCURACY", style="bold bright_cyan"),
+            Text("SELECTED SUPPORT ACCURACY" if solved else "BEST REPORTABLE SUPPORT ACCURACY", style=support_style),
             _accuracy_with_counts(
                 getattr(attempt, "support_accuracy", None),
                 getattr(attempt, "support_status", "legacy_missing"),
-                "bold bright_cyan",
+                support_style,
                 getattr(attempt, "task_metrics", None) or {},
                 "support",
             ),
         )
         grid.add_row(
-            Text("HELD-OUT QUERY ACCURACY", style="bold bright_magenta"),
+            Text("HELD-OUT QUERY ACCURACY", style=query_style),
             _accuracy_with_counts(
                 getattr(attempt, "query_accuracy", None),
                 getattr(attempt, "query_status", "legacy_missing"),
-                "bold bright_magenta",
+                query_style,
                 getattr(attempt, "task_metrics", None) or {},
                 "query",
             ),
         )
-        task_metrics = getattr(attempt, "task_metrics", None) or {}
-        quality_states = {1: "insufficient coverage", 2: "non-discriminating baseline", 3: "undefined evidence"}
-        for split, label in (("support", "Support quality"), ("query", "Held-out quality")):
-            if f"{split}_quality" in task_metrics:
-                status = int(task_metrics.get(f"{split}_quality_status", 0))
-                value = f"{task_metrics[f'{split}_quality']:.4f}" if status == 0 else quality_states.get(status, "unavailable")
-                grid.add_row(label, Text(value, style="bold yellow"))
         validation_status = getattr(attempt, "validation_status", "not_run")
         if validation_status == "exhaustive":
             grid.add_row("Validation", "complete Boolean input domain verified")
@@ -259,6 +269,10 @@ class RuntimeDisplay:
             grid.add_row("Selected path", label if work else f"{label} · {getattr(attempt, 'generations', 0)} generations")
             if work:
                 grid.add_row("Shared generations", f"{getattr(attempt, 'generations', 0)} total · {getattr(attempt, 'refine_generations', 0)} refinement")
+                grid.add_row(
+                    "Strategy work",
+                    " · ".join(f"{name}: {int(row.get('generations', 0))} generations / {int(row.get('preparation_steps', 0))} preparation" for name, row in work.items()),
+                )
         report_strategy = getattr(attempt, "report_strategy", None)
         if report_strategy is not None:
             report_label = STAGES.get(report_strategy, (str(report_strategy).replace("_", " ").title(), ""))[0]
@@ -300,16 +314,20 @@ class RuntimeDisplay:
             grid.add_row("Overmind upkeep", " · ".join(details))
 
         timing = Tree(Text(f"Timing · {_duration(task_seconds)} total", style="bold"), guide_style="dim")
+        lifecycle = getattr(attempt, "lifecycle_seconds", None) or {}
+        for phase, seconds in lifecycle.items():
+            timing.add(f"{phase.replace('_', ' ').title()}: {_duration(float(seconds))}")
+        stages = timing.add("Strategy detail (included above)") if lifecycle else timing
         for stage, seconds in (getattr(attempt, "stage_seconds", None) or {}).items():
             label = STAGES.get(stage, (stage.replace("_", " ").title(), ""))[0]
             inclusive = " (includes recursive work)" if stage in {"decompose", "decompose_first"} else ""
             state = (getattr(attempt, "strategy_status", None) or {}).get(stage, {})
             if state.get("status") in {"skipped", "not_reached"}:
-                timing.add(f"{label}: {state['status'].replace('_', ' ')} — {state.get('reason', '')}")
+                stages.add(f"{label}: {state['status'].replace('_', ' ')} — {state.get('reason', '')}")
                 continue
             if state.get("status") == "preparing":
                 inclusive += " (preparation; no generation completed)"
-            timing.add(f"{label}: {_duration(float(seconds))}{inclusive}")
+            stages.add(f"{label}: {_duration(float(seconds))}{inclusive}")
         body = Group(grid, Text(), timing)
         border = "green" if solved else "red"
         self.console.print(Panel(body, title=f"Task {cursor}/{total} · rung {rung} · {name}", border_style=border, padding=(1, 2)))

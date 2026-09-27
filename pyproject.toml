@@ -14,6 +14,7 @@ dependencies = [
     "huggingface-hub>=1.0",
     "matplotlib>=3.9",
     "networkx>=3.6",
+    "numpy>=2.0",
     "psutil>=6.0",
     "rich",
     "torch>=2.12.0",

@@ -40,6 +40,7 @@ from versal.orchestrator import Orchestrator, Solution, attempts_from_dicts, att
 from versal.reporting import write_run_report
 from versal.utils.device import capture_hardware_profile
 from versal.utils.files import file_sha256
+from versal.utils.lifecycle import Lifecycle
 from versal.utils.logging import Logger
 from versal.utils.proctor import Proctor
 from versal.utils.runtime_display import RuntimeDisplay
@@ -187,8 +188,13 @@ class OrchestratedTrial(Proctor):
                 if self.run_budget.poll() and solution is None:
                     self.pending_task = {"index": index, "cursor": task_cursor}
                 task_cursor += 1
-                orchestrator.finish_root_task(attempt)
-                self.library.flush_stats()  # deferred bump_stats writes land at the task boundary
+                lifecycle = getattr(orchestrator, "lifecycle", None) or Lifecycle()
+                if isolated is not None and attempt is not None:
+                    lifecycle.seconds.update(attempt.lifecycle_seconds)
+                lifecycle.seconds["task_load"] = task_load_seconds
+                with lifecycle.measure("cleanup"):
+                    orchestrator.finish_root_task(attempt)
+                    self.library.flush_stats()  # deferred bump_stats writes land at the task boundary
                 new_library_keys = [key for key in self.library.keys() if key not in library_keys_before]
                 if self.pending_task is None and hasattr(self.scheduler, "observe"):  # incomplete work is not scheduler feedback
                     self.scheduler.observe(entry.rung, attempt.metric if attempt is not None else 0.0, solution is not None)
@@ -199,6 +205,21 @@ class OrchestratedTrial(Proctor):
                 # The one-task materializer may retain this task for an immediate repeat.  The run
                 # loop must not retain a second reference while the next payload is being decoded.
                 task_value = None
+                self._write_run_summary(orchestrator, state, task_cursor, status="running")
+                with lifecycle.measure("checkpoint_save"):
+                    if new_library_keys:
+                        self._checkpoint(orchestrator, state, task_cursor, new_library_keys, solution, artifact_index=len(self.task_records))
+                    if self.archive_manager is not None and self.archive_manager.due(task_cursor):
+                        self._archive_boundary(orchestrator, state, task_cursor)
+                    elif task_cursor % self.checkpoint_every == 0:
+                        self._persist_resume_state(orchestrator, state, task_cursor)
+                total_seconds = time.perf_counter() - task_started
+                lifecycle.seconds["orchestration"] = lifecycle.seconds.get("orchestration", 0.0) + max(0.0, total_seconds - sum(lifecycle.seconds.values()))
+                if attempt is not None:
+                    attempt.seconds = total_seconds
+                    attempt.lifecycle_seconds = dict(lifecycle.seconds)
+                self.task_records[-1].update(seconds=total_seconds, lifecycle_seconds=dict(lifecycle.seconds))
+                self._write_run_summary(orchestrator, state, task_cursor, status="running")
                 self.display.task_finished(
                     task_cursor,
                     self.tasks_to_run,
@@ -206,19 +227,12 @@ class OrchestratedTrial(Proctor):
                     entry.name,
                     attempt,
                     solved=solution is not None,
-                    task_seconds=task_seconds,
+                    task_seconds=total_seconds,
                     new_library_keys=new_library_keys,
                     library_size=len(self.library),
                 )
                 active_entry = None
                 active_task_started = None
-                self._write_run_summary(orchestrator, state, task_cursor, status="running")
-                if new_library_keys:
-                    self._checkpoint(orchestrator, state, task_cursor, new_library_keys, solution, artifact_index=len(self.task_records))
-                if self.archive_manager is not None and self.archive_manager.due(task_cursor):
-                    self._archive_boundary(orchestrator, state, task_cursor)
-                elif task_cursor % self.checkpoint_every == 0:
-                    self._persist_resume_state(orchestrator, state, task_cursor)
                 if self.shutdown.requested:
                     break
         except ForcedShutdown:
@@ -290,7 +304,10 @@ class OrchestratedTrial(Proctor):
                 "library_size": len(self.library),
                 "counters": dict(orchestrator.counters),
                 "module_pool": len(state.modules),
-                "generations_run": state.generation,
+                "generations_run": sum(
+                    sum(int(work.get("generations", 0)) for work in record.get("strategy_work", {}).values()) if record.get("strategy_work") else int(record.get("generations", 0))
+                    for record in self.task_records
+                ),
                 "run_dir": str(self.run_dir),
             }
             self.display.run_finished(self.task_records, seconds=time.perf_counter() - run_started, library_size=len(self.library), status=final_status)
@@ -829,6 +846,9 @@ class OrchestratedTrial(Proctor):
                 "phase",
                 "strategy_work",
                 "strategy_status",
+                "strategy_evidence",
+                "quality",
+                "lifecycle_seconds",
             ):
                 value = getattr(attempt, name, None)
                 if value is not None and value != {}:
@@ -849,7 +869,14 @@ class OrchestratedTrial(Proctor):
         unique_tasks_attempted = len(seen_tasks)
         from versal.scoring import POLICY_VERSIONS
 
+        shared_rounds = sum(
+            sum(int(work.get("generations", 0)) for work in record["strategy_work"].values()) if record.get("strategy_work") else int(record.get("generations", 0))
+            for record in self.task_records
+        )
         summary = {
+            "schema_version": 2,
+            "shared_generations": shared_rounds,
+            "composition_generations": state.generation,
             "policy_versions": dict(POLICY_VERSIONS),
             "pending_task": self.pending_task,
             "run_budget": {
@@ -874,7 +901,7 @@ class OrchestratedTrial(Proctor):
             "library_keys": self.library.keys(),
             "counters": dict(orchestrator.counters) if orchestrator is not None else {},
             "outcomes": dict(outcomes),
-            "generations_run": state.generation,
+            "generations_run": shared_rounds,
             "skipped_rungs": [{"rung": s.rung, "error_type": s.error_type, "message": s.message} for s in self.skipped_rungs],
             "tasks": self.task_records,
             "interruptions": list(getattr(self, "interruptions", [])),

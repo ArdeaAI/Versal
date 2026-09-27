@@ -17,6 +17,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 from versal.dataset.icarus import Task
+from versal.evaluation_evidence import evaluation_valid
 from versal.evolution.composition import comp_from_dict, comp_to_dict
 from versal.evolution.genome import Genome, genome_from_dict, genome_to_dict
 from versal.evolution.loop import AssessedComposition, CompTaskSpec
@@ -37,6 +38,7 @@ class TaskSearchState:
     deficits: dict[str, float] = field(default_factory=dict)
     incumbent: dict[str, Any] | None = None
     frontier: dict[str, dict[str, Any]] = field(default_factory=dict)
+    evidence: dict[str, dict[str, Any]] = field(default_factory=dict)
     tabu: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     encounters: int = 0
 
@@ -175,7 +177,7 @@ class InterleavedSearch:
             return TaskSearchState()
         from versal.compact_state import file_digest, read_archive
 
-        if record.get("storage_version") == 1:
+        if record.get("storage_version") in {1, 2}:
             path = self.root / record["file"]
             if file_digest(path) != record["sha256"]:
                 raise ValueError("search population snapshot checksum mismatch")
@@ -214,17 +216,17 @@ class InterleavedSearch:
 
         visit(data)
         self.root.mkdir(parents=True, exist_ok=True)
-        temporary = self.root / f"{identity[:16]}.tmp"
+        temporary = self.root / f"{identity[:16]}.snapshot.json"
         write_archive(temporary, data)
         digest = file_digest(temporary)
-        filename = f"{identity[:16]}-{digest}.npz"
+        filename = f"{identity[:16]}-{digest}.json"
         destination = self.root / filename
         if destination.exists():
             temporary.unlink()
         else:
             temporary.replace(destination)
         self.index[identity] = {
-            "storage_version": 1,
+            "storage_version": 2,
             "file": filename,
             "sha256": digest,
             "incumbent": state.incumbent["key"] if state.incumbent else None,
@@ -266,6 +268,8 @@ class InterleavedSearch:
         return result
 
     def rank(self, result: StrategyResult) -> RefinementRank | None:
+        if not result.has_admissible_champion:
+            return None
         rank = self.owner._candidate_rank(result)
         if rank is None and result.champion_routed is not None:
             net = getattr(result.champion_routed, "snapshot", None)
@@ -344,8 +348,16 @@ class InterleavedSearch:
         seed_entries: list[Any] | None = None,
     ) -> StrategyResult:
         owner = self.owner
+        if not hasattr(owner, "lifecycle"):
+            from versal.utils.lifecycle import Lifecycle
+
+            owner.lifecycle = Lifecycle()
         identity = self.identity(task)
-        state = self._load(identity)
+        with owner.lifecycle.measure("search_state_load"):
+            state = self._load(identity)
+        state.frontier = {name: record for name, record in state.frontier.items() if evaluation_valid(record.get("metrics", {}))}
+        if state.incumbent and not evaluation_valid(state.incumbent.get("metrics", {})):
+            state.incumbent = None
         runtime = owner._runtime()
         runtime.search_lineage = identity
         if self.restored_replay is not None:
@@ -412,9 +424,11 @@ class InterleavedSearch:
 
         def eligible(name: str) -> bool:
             before = time.perf_counter()
-            ready = sessions[name].ready(runtime)
+            with owner.lifecycle.measure("preparation"):
+                ready = sessions[name].ready(runtime)
             elapsed = time.perf_counter() - before
             work[name]["seconds"] += elapsed
+            work[name]["preparation_seconds"] += elapsed
             stages = getattr(owner, "_active_stages", None)
             if stages is not None:
                 stages[name] = round(stages.get(name, 0.0) + elapsed, 3)
@@ -439,9 +453,14 @@ class InterleavedSearch:
             owner.display.stage_started(selected, phase=phase, shared_generation=used + 1)
             before = time.perf_counter()
             evaluations, steps = session.evaluations, session.optimizer_steps
-            outcome = session.advance(runtime)
+            with owner.lifecycle.measure("search") as span:
+                outcome = session.advance(runtime)
+                if outcome.preparation_steps:
+                    span.name = "preparation"
             elapsed = time.perf_counter() - before
             work[selected]["seconds"] += elapsed
+            work[selected]["evaluations"] += session.evaluations - evaluations
+            work[selected]["optimizer_steps"] += session.optimizer_steps - steps
             stages = getattr(owner, "_active_stages", None)
             if stages is not None:
                 stages[selected] = round(stages.get(selected, 0.0) + elapsed, 3)
@@ -450,13 +469,22 @@ class InterleavedSearch:
                 if outcome.has_report_candidate and (best_report is None or owner._report_candidate_value(outcome) > owner._report_candidate_value(best_report)):
                     best_report = outcome
                 remaining -= outcome.preparation_steps
-                work[selected]["evaluations"] += session.evaluations - evaluations
-                work[selected]["optimizer_steps"] += session.optimizer_steps - steps
                 work[selected]["preparation_steps"] += outcome.preparation_steps
                 work[selected]["preparation_seconds"] += elapsed
                 owner.display.stage_result(selected, "continue", "preparing candidates", seconds=elapsed, depth=depth)
                 continue
             outcome = owner._cross_validate_result(outcome, task)
+            evidence = state.evidence.setdefault(selected, {})
+            evidence["latest"] = {
+                "strategy_metrics": dict(outcome.strategy_metrics),
+                "champion_metrics": dict(outcome.champion_metrics),
+                "report_candidate_metrics": dict(outcome.report_candidate_metrics),
+                "validation_status": outcome.validation_status,
+                "validation_metrics": dict(outcome.validation_metrics),
+                "representation": outcome.representation,
+            }
+            if outcome.validation_status != "not_run":
+                evidence["last_validation"] = dict(evidence["latest"])
             owner._consider_parent_report_result(outcome, depth=depth)
             if outcome.has_report_candidate and (best_report is None or owner._report_candidate_value(outcome) > owner._report_candidate_value(best_report)):
                 best_report = outcome
@@ -470,8 +498,6 @@ class InterleavedSearch:
             remaining -= cost
             refined += cost if phase == "refine" else 0
             work[selected]["generations"] += cost
-            work[selected]["evaluations"] += session.evaluations - evaluations
-            work[selected]["optimizer_steps"] += session.optimizer_steps - steps
             previous = self.from_record(state.frontier[selected]) if selected in state.frontier else None
             accepted = owner._accepts_result(outcome)
             improves_incumbent = accepted and self.improves(outcome, incumbent)
@@ -506,22 +532,24 @@ class InterleavedSearch:
             owner.display.stage_result(
                 selected, "accepted" if improves_incumbent else "continue", f"{phase} · shared generation {used}", seconds=elapsed, depth=depth, support_accuracy=support
             )
-        tabu.commit()
-        for session in sessions.values():
-            if isinstance(session, RoutedSession):
-                session.finish()
-        for session in sessions.values():
-            saver = getattr(session.strategy, "save_preparation", None)
-            if saver is not None:
-                saver(runtime)
-        state.sessions = {name: session.state_dict() for name, session in sessions.items()}
-        state.encounters += 1
-        self._save(identity, state)
+        with owner.lifecycle.measure("search_state_save"):
+            tabu.commit()
+            for session in sessions.values():
+                if isinstance(session, RoutedSession):
+                    session.finish()
+            for session in sessions.values():
+                saver = getattr(session.strategy, "save_preparation", None)
+                if saver is not None:
+                    saver(runtime)
+            state.sessions = {name: session.state_dict() for name, session in sessions.items()}
+            state.encounters += 1
+            self._save(identity, state)
         result = incumbent or best_report or StrategyResult("interleaved", 0.0, 0)
         result.generations_used = used
         result.refinement_generations = refined
         result.phase = phase
         result.strategy_work = work
+        result.strategy_evidence = copy.deepcopy(state.evidence)
         result.strategy_status = {
             name: {
                 "status": "ran" if work[name]["generations"] else "preparing" if work[name]["preparation_steps"] else "skipped" if session.skip_reason else "not_reached",
@@ -542,6 +570,7 @@ class InterleavedSearch:
         }
         result.strategy_metrics.update(tabu.metrics())
         for name, session in sessions.items():
+            result.resource_metrics.update(getattr(session, "resource_metrics", {}))
             if session.skip_reason is not None:
                 result.strategy_metrics[f"{name}_ineligible"] = 1.0
         return result

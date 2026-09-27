@@ -88,7 +88,7 @@ class SpatialStrategy:
             if runtime.should_stop() or runtime.should_shutdown():
                 break
             result = session.advance(runtime)
-            if result.metric >= best.metric:
+            if result.has_report_candidate and (not best.has_report_candidate or result.metric >= best.metric):
                 best = result
             if runtime.accepted(type("Candidate", (), {"metrics": result.champion_metrics})()):
                 break

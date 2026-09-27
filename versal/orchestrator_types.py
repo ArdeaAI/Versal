@@ -25,12 +25,15 @@ class Attempt:
     refine_generations: int = 0
     seconds: float = 0.0
     stage_seconds: dict[str, float] = field(default_factory=dict)
+    lifecycle_seconds: dict[str, float] = field(default_factory=dict)
     sample_metrics: dict[str, float] = field(default_factory=dict)
     size_metrics: dict[str, float] = field(default_factory=dict)
     resource_metrics: dict[str, float] = field(default_factory=dict)
     report_metric: float | None = None
     report_strategy: str | None = None
     report_representation: str | None = None
+    quality: dict[str, dict[str, Any]] = field(default_factory=dict)
+    strategy_evidence: dict[str, Any] = field(default_factory=dict)
     task_metrics: dict[str, float] = field(default_factory=dict)
     strategy_metrics: dict[str, float] = field(default_factory=dict)
     validation_status: str = "not_run"
@@ -69,6 +72,8 @@ class Attempt:
             data["seconds"] = self.seconds
         if self.stage_seconds:
             data["stage_seconds"] = self.stage_seconds
+        if self.lifecycle_seconds:
+            data["lifecycle_seconds"] = self.lifecycle_seconds
         if self.sample_metrics:
             data["sample_metrics"] = self.sample_metrics
         if self.size_metrics:
@@ -81,6 +86,10 @@ class Attempt:
             data["report_strategy"] = self.report_strategy
         if self.report_representation is not None:
             data["report_representation"] = self.report_representation
+        if self.quality:
+            data["quality"] = self.quality
+        if self.strategy_evidence:
+            data["strategy_evidence"] = self.strategy_evidence
         if self.task_metrics:
             data["task_metrics"] = self.task_metrics
         if self.strategy_metrics:
@@ -125,12 +134,15 @@ class Attempt:
             refine_generations=int(data.get("refine_generations", 0)),
             seconds=float(data.get("seconds", 0.0)),
             stage_seconds=dict(data.get("stage_seconds", {})),
+            lifecycle_seconds=dict(data.get("lifecycle_seconds", {})),
             sample_metrics=dict(data.get("sample_metrics", {})),
             size_metrics=dict(data.get("size_metrics", {})),
             resource_metrics=dict(data.get("resource_metrics", {})),
             report_metric=float(data["report_metric"]) if data.get("report_metric") is not None else None,
             report_strategy=str(data["report_strategy"]) if data.get("report_strategy") is not None else None,
             report_representation=str(data["report_representation"]) if data.get("report_representation") is not None else None,
+            quality=dict(data.get("quality", {})),
+            strategy_evidence=dict(data.get("strategy_evidence", {})),
             task_metrics={str(key): float(value) for key, value in data.get("task_metrics", {}).items()},
             strategy_metrics={str(key): float(value) for key, value in data.get("strategy_metrics", {}).items()},
             validation_status=str(data.get("validation_status", "not_run")),

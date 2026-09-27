@@ -40,6 +40,7 @@ steps = 20
 
 [evolution.composition]
 pop_size = 24
+max_initial_glue_values = 2000000
 
 [evolution.modules]
 pop_size = 32

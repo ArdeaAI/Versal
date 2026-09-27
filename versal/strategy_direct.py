@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 from versal.dataset.icarus import Axis, Level0Encoder, Task, model_output_features, support_loader
 from versal.evaluation import encode, input_width, output_features, without_query
+from versal.evaluation_evidence import fitness_order
 from versal.evolution.evolver import Assessed, Evolver, TaskAdapter
 from versal.evolution.genome import Genome, InnovationTracker, genome_to_dict
 from versal.evolution.loop import CompTaskSpec
@@ -205,6 +206,7 @@ class DirectStrategy:
                 except ValueError:
                     continue
             grafted.extend(_restamp_genome(genome, tracker) for genome in (seed_genomes or []))
+            grafted = [genome for genome in grafted if len(genome.input_ids) == adapter.n_inputs and len(genome.output_ids) == adapter.n_outputs]
             if grid is not None:
                 from versal.evolution.init import stamp_input_coordinates
 
@@ -232,11 +234,11 @@ class DirectStrategy:
                     seed_metric = value if seed_metric is None else max(seed_metric, value)
 
         stop = runtime.stall_factory(budget)
-        best: Assessed = max(state.population, key=lambda item: item.fitness)
+        best: Assessed = max(state.population, key=fitness_order)
         generations = 0
         for generation in range(budget):
-            generation_best = max(state.population, key=lambda item: item.fitness)
-            if generation_best.fitness > best.fitness:
+            generation_best = max(state.population, key=fitness_order)
+            if fitness_order(generation_best) > fitness_order(best):
                 best = generation_best
             if seed_fingerprints:
                 refresh_seed_metric()
@@ -272,8 +274,8 @@ class DirectStrategy:
                     raise
                 verification_timed_out = True
         if verification_timed_out:
-            final_best = max(state.population, key=lambda item: item.fitness)
-            if final_best.fitness > best.fitness:
+            final_best = max(state.population, key=fitness_order)
+            if fitness_order(final_best) > fitness_order(best):
                 best = final_best
             return StrategyResult(
                 strategy=self.name,

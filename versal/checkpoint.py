@@ -26,7 +26,7 @@ def write_checkpoint(directory: Path, payload: dict[str, Any]) -> Path:
     from versal.compact_state import write_document
 
     path = directory / "checkpoint.json"
-    write_document(path, payload, ("loop_state", "loop", "search_state", "torch_rng"))
+    write_document(path, payload, ("loop_state", "loop", "search_state", "search", "torch_rng"))
     return path
 
 

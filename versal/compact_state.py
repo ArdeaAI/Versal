@@ -1,23 +1,26 @@
 """
-Versioned JSON metadata plus lossless typed arrays, without pickle or float narrowing.
+Standard NPZ numeric arrays with separately readable JSON application metadata.
 
-Record columns preserve Python integer/float/bool distinctions. Old JSON documents
-and gzip search snapshots stay readable; only newly written state uses this codec.
+Schema 2 references named NPY members using $array and a Python container hint.
+Only schema 1 reading retains the historical embedded-manifest record codec.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
+import math
 import os
 import zipfile
+from array import array as python_array
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-VERSION = 1
+VERSION = 2
 
 
 def file_digest(path: Path) -> str:
@@ -28,54 +31,10 @@ def file_digest(path: Path) -> str:
     return digest.hexdigest()
 
 
-def write_archive(path: Path, value: Any) -> None:
-    arrays = 0
-    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
-
-        def write(name: str, data: bytes | str) -> None:
-            info = zipfile.ZipInfo(name)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            archive.writestr(info, data)
-
-        def pack(item: Any) -> Any:
-            nonlocal arrays
-            if isinstance(item, dict):
-                return {key: pack(item[key]) for key in sorted(item, key=str)}
-            if isinstance(item, (list, tuple)):
-                if len(item) >= 32 and type(item[0]) in {bool, int, float} and all(type(value) is type(item[0]) for value in item):
-                    dtype = {bool: "?", int: "<i8", float: "<f8"}[type(item[0])]
-                    try:
-                        array = np.asarray(item, dtype=dtype)
-                    except OverflowError:
-                        return list(item)
-                    name = f"arrays/{arrays}.npy"
-                    arrays += 1
-                    buffer = io.BytesIO()
-                    np.save(buffer, array, allow_pickle=False)
-                    write(name, buffer.getvalue())
-                    return {"$array": name}
-                if len(item) >= 16 and all(isinstance(value, dict) for value in item):
-                    keys = sorted(set().union(*(value.keys() for value in item)), key=str)
-                    if all(value.keys() == item[0].keys() for value in item):
-                        return {"$records": {key: pack([value[key] for value in item]) for key in keys}, "$length": len(item)}
-                    return {
-                        "$sparse_records": {
-                            key: {"indices": pack([index for index, value in enumerate(item) if key in value]), "values": pack([value[key] for value in item if key in value])}
-                            for key in keys
-                        },
-                        "$length": len(item),
-                    }
-                return [pack(value) for value in item]
-            return item
-
-        manifest = {"storage_version": VERSION, "data": pack(value)}
-        write("manifest.json", json.dumps(manifest, separators=(",", ":")))
-
-
-def read_archive(path: Path) -> Any:
+def _read_legacy_archive(path: Path) -> Any:
     with zipfile.ZipFile(path) as archive:
         manifest = json.loads(archive.read("manifest.json"))
-        if manifest["storage_version"] != VERSION:
+        if manifest["storage_version"] != 1:
             raise ValueError("unsupported typed-array state version")
 
         def unpack(item: Any) -> Any:
@@ -98,33 +57,131 @@ def read_archive(path: Path) -> Any:
 
 
 def write_document(path: Path, value: dict[str, Any], bulk_fields: tuple[str, ...]) -> None:
-    fields = {key: value[key] for key in bulk_fields if key in value}
-    temporary = path.with_suffix(".arrays.tmp")
-    write_archive(temporary, fields)
-    digest = file_digest(temporary)
+    """
+    Publish the immutable array sidecar before atomically replacing its JSON owner.
+    """
+    temporary_arrays = path.with_suffix(".arrays.tmp")
+    previous = json.loads(path.read_text()).get("typed_state", {}).get("file") if path.exists() else None
+    count = 0
+    with zipfile.ZipFile(temporary_arrays, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
+
+        def save(values: np.ndarray, container: str) -> dict[str, str]:
+            nonlocal count
+            if values.dtype.hasobject:
+                raise ValueError("checkpoint arrays cannot contain Python objects")
+            name = f"array_{count:06d}"
+            count += 1
+            info = zipfile.ZipInfo(name + ".npy")
+            info.compress_type = zipfile.ZIP_DEFLATED
+            with archive.open(info, "w", force_zip64=True) as stream:
+                np.lib.format.write_array(stream, values, allow_pickle=False)
+            return {"$array": name, "container": container}
+
+        def pack(item: Any, numeric_lists: bool = True) -> Any:
+            if isinstance(item, float) and not math.isfinite(item):
+                return save(np.asarray(item), "scalar")
+            if isinstance(item, np.ndarray):
+                return save(item, "ndarray")
+            if isinstance(item, python_array):
+                return save(np.asarray(item), "array:" + item.typecode)
+            if isinstance(item, bytes):
+                return save(np.frombuffer(item, dtype=np.uint8), "bytes")
+            if isinstance(item, dict):
+                # Legacy application dictionaries remain accepted; new state producers pass
+                # buffers directly, avoiding a base64 expansion even before persistence.
+                if {"dtype", "shape", "bytes"} <= item.keys():
+                    raw = item["bytes"]
+                    encoded = isinstance(raw, str)
+                    values = np.frombuffer(base64.b64decode(raw) if encoded else raw, dtype=np.dtype(item["dtype"])).reshape(item["shape"])
+                    return {**item, "bytes": save(values, "base64" if encoded else "bytes")}
+                return {
+                    key: save(np.frombuffer(base64.b64decode(str(child)), dtype=np.float32), "base64") if key == "glue_f32_b64" else pack(child, numeric_lists)
+                    for key, child in sorted(item.items(), key=lambda pair: str(pair[0]))
+                }
+            if isinstance(item, (list, tuple)):
+                if numeric_lists and len(item) >= 32 and type(item[0]) in {bool, int, float} and all(type(child) is type(item[0]) for child in item):
+                    try:
+                        values = np.asarray(item, dtype={bool: "?", int: "<i8", float: "<f8"}[type(item[0])])
+                    except OverflowError:
+                        pass
+                    else:
+                        return save(values, "list")
+                return [pack(child, numeric_lists) for child in item]
+            return item
+
+        metadata = {key: pack(item, key in bulk_fields) for key, item in value.items()}
+    with temporary_arrays.open("rb") as stream:
+        os.fsync(stream.fileno())
+    digest = file_digest(temporary_arrays)
     destination = path.with_name(f"{path.stem}.{digest[:20]}.npz")
     if destination.exists():
-        temporary.unlink()
+        temporary_arrays.unlink()
     else:
-        os.replace(temporary, destination)
-    metadata = {key: item for key, item in value.items() if key not in fields}
+        os.replace(temporary_arrays, destination)
     metadata["typed_state"] = {"version": VERSION, "file": destination.name, "sha256": digest}
-    previous = json.loads(path.read_text()).get("typed_state", {}).get("file") if path.exists() else None
-    temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(metadata, indent=2))
-    os.replace(temporary, path)
-    if previous and previous != destination.name:
+    temporary_json = path.with_suffix(".json.tmp")
+    with temporary_json.open("w") as stream:
+        json.dump(metadata, stream, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary_json, path)
+    if previous and previous != destination.name and Path(previous).name == previous:
         path.with_name(previous).unlink(missing_ok=True)
 
 
 def read_document(path: Path) -> dict[str, Any]:
+    """
+    Read schema 2 JSON/NPZ or an unchanged historical JSON/schema 1 document.
+    """
     value = json.loads(path.read_text())
     record = value.pop("typed_state", None)
-    if record is not None:
-        if record["version"] != VERSION or Path(record["file"]).name != record["file"]:
-            raise ValueError("invalid typed state reference")
-        source = path.with_name(record["file"])
-        if file_digest(source) != record["sha256"]:
-            raise ValueError("typed state checksum mismatch")
-        value.update(read_archive(source))
-    return value
+    if record is None:
+        return value
+    if record["version"] not in {1, VERSION} or Path(record["file"]).name != record["file"]:
+        raise ValueError("invalid typed state reference")
+    source = path.with_name(record["file"])
+    if file_digest(source) != record["sha256"]:
+        raise ValueError("typed state checksum mismatch")
+    if record["version"] == 1:
+        value.update(_read_legacy_archive(source))
+        return value
+    with np.load(source, allow_pickle=False) as arrays:
+
+        def unpack(item: Any) -> Any:
+            if isinstance(item, dict):
+                if set(item) == {"$array", "container"}:
+                    values = arrays[item["$array"]]
+                    container = item["container"]
+                    if container == "list":
+                        return values.tolist()
+                    if container == "scalar":
+                        return values.item()
+                    if container == "ndarray":
+                        return values
+                    if container == "bytes":
+                        return values.astype(values.dtype.newbyteorder("="), copy=False).tobytes()
+                    if container == "base64":
+                        return base64.b64encode(values.astype(values.dtype.newbyteorder("="), copy=False).tobytes()).decode("ascii")
+                    if container.startswith("array:"):
+                        result = python_array(container.removeprefix("array:"))
+                        result.frombytes(values.astype(values.dtype.newbyteorder("="), copy=False).tobytes())
+                        return result
+                    raise ValueError(f"unsupported array container: {container}")
+                return {key: unpack(child) for key, child in item.items()}
+            return [unpack(child) for child in item] if isinstance(item, list) else item
+
+        return unpack(value)
+
+
+def write_archive(path: Path, value: dict[str, Any]) -> None:
+    """
+    Write a search snapshot as a JSON owner and standard NPZ sidecar.
+    """
+    write_document(path, value, tuple(value))
+
+
+def read_archive(path: Path) -> dict[str, Any]:
+    """
+    Accept historical single-file ZIP archives and current JSON-owned snapshots.
+    """
+    return _read_legacy_archive(path) if zipfile.is_zipfile(path) else read_document(path)

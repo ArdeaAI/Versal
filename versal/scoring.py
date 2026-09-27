@@ -8,6 +8,7 @@ coverage, 2 a non-discriminating baseline, and 3 undefined evidence.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -261,11 +262,12 @@ def continuous(stats: dict[str, float]) -> tuple[float, int, dict[str, float]]:
 def metrics_from_stats(stats: dict[str, float], split: str) -> dict[str, float]:
     kind = next(name for name, number in KINDS.items() if number == int(stats["kind"]))
     score, status, diagnostics = SCORERS.get(kind)(stats)
-    if not stats.get("valid", 0) or stats.get("invalid_prediction", 0) or stats.get("invalid_target", 0):
+    execution_valid = bool(stats.get("valid", 0)) and not stats.get("invalid_prediction", 0) and not stats.get("invalid_target", 0) and math.isfinite(score)
+    if not execution_valid:
         status = 3
     elif stats.get("invalid_context", 0):
         status = 1
-    if not torch.isfinite(torch.tensor(score)):
+    if not math.isfinite(score):
         score, status = 0.0, 3
     if kind != "continuous" and "baseline_correct" in stats:
         baseline_stats = {**stats, **{key.removeprefix("baseline_"): value for key, value in stats.items() if key.startswith("baseline_")}}
@@ -278,6 +280,7 @@ def metrics_from_stats(stats: dict[str, float], split: str) -> dict[str, float]:
         )
     return {
         f"{split}_quality": score,
+        f"{split}_evaluation_valid": float(execution_valid),
         f"{split}_quality_status": float(status),
         f"{split}_quality_defined": float(status == 0),
         "scoring_policy_version": float(SCORING_VERSION),

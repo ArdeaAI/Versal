@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 from versal.dataset.icarus import Level0Encoder
 from versal.evaluation import evaluate
+from versal.evaluation_evidence import evaluation_valid, fitness_order
 from versal.evolution.evaluate import standard as standard_evaluate
 from versal.evolution.fitness import FitnessAggregator, stamp_complexity_metrics
 from versal.evolution.genome import Genome, InnovationTracker, make_acyclic
@@ -554,7 +555,7 @@ class Evolver:
                 self.topology_tabu.observe_evaluated("module", genome_to_dict(item.genome))
             self.topology_tabu.commit()  # durable only after the batch finished assessment
         self._apply_novelty(state.population, state, adapter)
-        state.best = max(state.population, key=lambda item: item.fitness)
+        state.best = max(state.population, key=fitness_order)
         self.species_history = state.species_history
         return state
 
@@ -574,7 +575,7 @@ class Evolver:
         for item in population:
             if item.descriptor is None and item.module is not None:
                 item.descriptor = compute_descriptor(item.module, probe)
-        scored = [item for item in population if item.descriptor is not None and item.fitness > _FLOOR_FITNESS]
+        scored = [item for item in population if item.descriptor is not None and evaluation_valid(item.metrics)]
         if not scored:
             return
         dimension = len(scored[0].descriptor or ())
@@ -598,6 +599,11 @@ class Evolver:
         """
         Produce exactly the usual offspring before resumable assessment batches.
         """
+        if self.fitness.objective_components:
+            for item in assessed:
+                if not evaluation_valid(item.metrics):
+                    item.objectives = [_FLOOR_FITNESS] * len(self.fitness.objective_components)
+        assessed = [item for item in assessed if evaluation_valid(item.metrics)] or assessed
         ctx = self._context(state)
         from versal.evolution.genome import genome_to_dict
 
@@ -613,7 +619,7 @@ class Evolver:
         if pareto:
             floor_vector = [_FLOOR_FITNESS] * len(self.fitness.objective_components)
             for item in assessed:
-                item.objectives = floor_vector.copy() if item.fitness <= _FLOOR_FITNESS else self.fitness.objectives(item.genome, item.metrics)
+                item.objectives = floor_vector.copy() if not evaluation_valid(item.metrics) else self.fitness.objectives(item.genome, item.metrics)
         plans = self.speciate(genomes, fitnesses, rng=state.rng, elitism=self.elitism, pop_size=self.pop_size)
         state.species_history.append({plan.species_id: len(plan.members) for plan in plans})
 

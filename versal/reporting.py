@@ -17,12 +17,21 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Iterable
 
+from versal.quality_reporting import quality_evidence
 from versal.utils.files import file_sha256
 
-REPORT_SCHEMA_VERSION = 1
+REPORT_SCHEMA_VERSION = 2
 RUNG_FIELDS = (
     "rung",
     "task_count",
+    "quality_metric",
+    "quality_defined_count",
+    "quality_evaluated_count",
+    "quality_mean",
+    "quality_max",
+    "baseline_mean",
+    "quality_gain_mean",
+    "validation_statuses",
     "query_count",
     "query_coverage",
     "highest_held_out_accuracy",
@@ -100,6 +109,52 @@ def _support(row: dict[str, Any]) -> float | None:
     return None
 
 
+def _row_quality(row: dict[str, Any], split: str) -> dict[str, Any]:
+    evidence = (row.get("quality") or {}).get(split)
+    return evidence if evidence else quality_evidence(row.get("task_metrics") or {}, split)
+
+
+def _quality_groups(rows: list[dict[str, Any]], split: str = "query") -> dict[str, dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        item = _row_quality(row, split)
+        grouped[f"{item['name']}@{item.get('policy_version') or 'legacy'}"].append(item)
+    result = {}
+    for key, items in sorted(grouped.items()):
+        known = items[0]["name"] != "unspecified_contract_quality"
+        values = [item["value"] for item in items if item["defined"] and item["value"] is not None]
+        baselines = [item["baseline"] for item in items if item["baseline"] is not None]
+        gains = [item["gain_over_baseline"] for item in items if item["gain_over_baseline"] is not None]
+        result[key] = {
+            "metric": items[0]["name"],
+            "policy_version": items[0].get("policy_version"),
+            "task_count": len(items),
+            "evaluated_count": sum(item["value"] is not None for item in items),
+            "defined_count": len(values),
+            "mean": _mean(values) if known else None,
+            "max": max(values) if values and known else None,
+            "baseline_mean": _mean(baselines) if known else None,
+            "gain_mean": _mean(gains) if known else None,
+            "definition_statuses": dict(Counter(item["status"] for item in items)),
+        }
+    return result
+
+
+def _quality_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    groups = _quality_groups(rows)
+    comparable = next(iter(groups.values())) if len(groups) == 1 else {}
+    return {
+        "quality_metric": comparable.get("metric", "mixed" if groups else "unavailable"),
+        "quality_defined_count": sum(group["defined_count"] for group in groups.values()),
+        "quality_evaluated_count": sum(group["evaluated_count"] for group in groups.values()),
+        "quality_mean": comparable.get("mean"),
+        "quality_max": comparable.get("max"),
+        "baseline_mean": comparable.get("baseline_mean"),
+        "quality_gain_mean": comparable.get("gain_mean"),
+        "validation_statuses": dict(Counter(row.get("validation_status", "not_run") for row in rows)),
+    }
+
+
 def _mean(values: Iterable[float]) -> float | None:
     materialized = list(values)
     return sum(materialized) / len(materialized) if materialized else None
@@ -158,6 +213,7 @@ def _rung_rows(tasks: list[dict[str, Any]], configured_rungs: Iterable[Any]) -> 
         output.append(
             {
                 "rung": rung,
+                **_quality_summary(rows),
                 "task_count": len(rows),
                 "query_count": len(held),
                 "query_coverage": len(held) / len(rows) if rows else None,
@@ -209,9 +265,14 @@ def build_run_report(run_dir: Path, library: Path | None = None) -> dict[str, An
         if _held_out(row) is not None
     )
     stage_seconds: Counter[str] = Counter()
+    lifecycle_seconds: Counter[str] = Counter()
+    strategy_work: dict[str, Counter[str]] = defaultdict(Counter)
     resource_events: Counter[str] = Counter()
     strategy_metrics: dict[str, list[float]] = defaultdict(list)
     for row in tasks:
+        lifecycle_seconds.update(row.get("lifecycle_seconds") or {})
+        for name, work in (row.get("strategy_work") or {}).items():
+            strategy_work[name].update(work)
         if isinstance(row.get("stage_seconds"), dict):
             for name, value in row["stage_seconds"].items():
                 if (number := _finite(value)) is not None:
@@ -288,12 +349,20 @@ def build_run_report(run_dir: Path, library: Path | None = None) -> dict[str, An
             "repeated_attempts": repeated_attempts,
             "unique_pool_references": unique_pool_references,
             "revisit_slots": revisit_slots,
-            "generations": int(summary.get("generations_run", summary.get("total_generations", 0)) or 0),
+            "generations": sum(int(work.get("generations", 0)) for work in strategy_work.values()) if strategy_work else int(summary.get("generations_run", 0)),
+            "shared_rounds": sum(int(row.get("generations", 0)) for row in tasks if row.get("strategy_work")),
+            "preparation_steps": sum(int(work.get("preparation_steps", 0)) for work in strategy_work.values()),
+            "composition_generations": summary.get("composition_generations", summary.get("generations_run")),
             "seconds": sum(_finite(row.get("seconds")) or 0.0 for row in tasks),
             "search_metric": summary.get("search_metric", "metric"),
             "report_metric": summary.get("report_metric", "report_metric"),
         },
         "quality": {
+            "query_metric_groups": _quality_groups(tasks),
+            "support_metric_groups": _quality_groups(tasks, "support"),
+            "query_definition_statuses": dict(Counter(_row_quality(row, "query")["status"] for row in tasks)),
+            "query_defined_count": sum(_row_quality(row, "query")["defined"] for row in tasks),
+            "validation_statuses": dict(Counter(row.get("validation_status", "not_run") for row in tasks)),
             "held_out_query_count": len(held),
             "held_out_query_coverage": len(held) / len(tasks) if tasks else None,
             "held_out_accuracy_mean": _mean(held),
@@ -323,6 +392,7 @@ def build_run_report(run_dir: Path, library: Path | None = None) -> dict[str, An
             "held_out_task_usage": dict(sorted(report_strategy_counts.items())),
             "held_out_representations": dict(sorted(report_representation_counts.items())),
             "stage_seconds": dict(sorted(stage_seconds.items())),
+            "work": {name: dict(work) for name, work in sorted(strategy_work.items())},
             "metrics": {name: {"count": len(values), "mean": _mean(values), "max": max(values)} for name, values in sorted(strategy_metrics.items())},
         },
         "behavior": {
@@ -337,6 +407,7 @@ def build_run_report(run_dir: Path, library: Path | None = None) -> dict[str, An
             "routed_distillation_gap_mean": _mean(distillation_gaps),
         },
         "resources": {
+            "lifecycle_seconds": dict(sorted(lifecycle_seconds.items())),
             "events": dict(sorted(resource_events.items())),
             "counters": counters,
             "dataset": {
@@ -351,8 +422,21 @@ def build_run_report(run_dir: Path, library: Path | None = None) -> dict[str, An
             "admissions": sum(len(row.get("new_library_keys", [])) for row in tasks if isinstance(row.get("new_library_keys", []), list)),
             "gc_removed": int(summary.get("gc_removed", 0) or 0),
         },
+        "task_evidence": [
+            {
+                "task": row.get("task"),
+                "rung": row.get("rung"),
+                "quality": {split: _row_quality(row, split) for split in ("support", "query")},
+                "validation_status": row.get("validation_status", "not_run"),
+                "validation_metrics": row.get("validation_metrics", {}),
+                "strategies": row.get("strategy_evidence", {}),
+            }
+            for row in tasks
+        ],
         "rungs": _rung_rows(tasks, summary.get("rungs", [])),
         "limitations": [
+            "Contract quality is aggregated only within a known metric family and policy version. Literal accuracy fields are secondary diagnostics.",
+            "Lifecycle timers are exclusive; historical stage timers may include nested work and must not be added to lifecycle totals.",
             "Missing held-out values are excluded from aggregates and rendered as N/A; valid zeroes are retained.",
             "The report is observational and cannot establish causality or matched-baseline superiority.",
             "Live end-state library metadata is index-level; the immutable starting identity hashes payload files without decoding them.",
@@ -408,57 +492,60 @@ def _markdown(report: dict[str, Any]) -> str:
             lines.append(f"- Starting library: {int(library_start['entry_count'])} entries; content hash `{library_start.get('content_sha256', 'unavailable')}`.")
         elif library_start.get("reason"):
             lines.append(f"- Starting library identity unavailable: {library_start['reason']}.")
-    first = quality["first_occurrence"]
     lines.extend(
         [
             "",
-            "## Executive summary",
+            "## Run and contract quality",
             "",
-            (
-                f"Status `{run['status']}`; {run['tasks_attempted']}/{run['tasks_to_run']} tasks; {run['generations']:,} generations; "
-                f"{_display(run['seconds'], 1)} recorded task-seconds. Held-out query accuracy covered {quality['held_out_query_count']} tasks "
-                f"(mean {_display(quality['held_out_accuracy_mean'])}, maximum {_display(quality['held_out_accuracy_max'])}); support accuracy is reported "
-                f"separately (mean {_display(quality['support_accuracy_mean'])}, maximum {_display(quality['support_accuracy_max'])}). "
-                f"The pool contains {run['unique_pool_references']} unique reference(s); {run['repeated_attempts']} completed attempt(s) are revisits."
-            ),
-            (
-                f"First-occurrence-only quality covers {first['held_out_query_count']}/{first['task_count']} query evaluations "
-                f"(mean {_display(first['held_out_accuracy_mean'])}, maximum {_display(first['held_out_accuracy_max'])})."
-            ),
+            f"Status `{run['status']}`; {run['tasks_attempted']}/{run['tasks_to_run']} attempts; {run['shared_rounds']} shared rounds; "
+            f"{run['generations']} completed strategy generations; {run['preparation_steps']} preparation steps. "
+            f"Recorded task time: {_display(run['seconds'], 1)} seconds.",
+            f"Held-out queries evaluated: {quality['held_out_query_count']}; defined contract quality: {quality['query_defined_count']}. "
+            "Different quality families are reported separately.",
+            "",
+            "| Metric and policy | Evaluated | Defined | Mean quality | Best quality | Baseline mean | Mean gain |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ]
+    )
+    for name, group in quality["query_metric_groups"].items():
+        cells = [name, group["evaluated_count"], group["defined_count"], *[_display(group[key]) for key in ("mean", "max", "baseline_mean", "gain_mean")]]
+        lines.append("| " + " | ".join(map(str, cells)) + " |")
+    lines.extend(
+        [
+            "",
+            f"Definition status: {quality['query_definition_statuses']}.",
+            f"Validation: {quality['validation_statuses']}.",
             "",
             "## Per-rung results",
             "",
-            "| Rung | Tasks | Query coverage | Held-out max | Held-out mean | Winning task | Support max | Support mean | Accepted | Failed | Admissions | Seconds |",
-            "|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|",
+            "| Rung | Tasks | Metric | Defined quality | Best quality | Mean quality | Raw accuracy mean | Accepted | Failed | Seconds |",
+            "|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|",
         ]
     )
     for row in report["rungs"]:
-        coverage = "N/A" if row["query_coverage"] is None else f"{row['query_count']}/{row['task_count']} ({100 * row['query_coverage']:.1f}%)"
-        cells = (
+        cells = [
             row["rung"],
             row["task_count"],
-            coverage,
-            _display(row["highest_held_out_accuracy"]),
+            row["quality_metric"],
+            row["quality_defined_count"],
+            _display(row["quality_max"]),
+            _display(row["quality_mean"]),
             _display(row["mean_held_out_accuracy"]),
-            row["winning_task"] or "N/A",
-            _display(row["support_maximum"]),
-            _display(row["support_mean"]),
             row["accepted_outcomes"],
             row["failures"],
-            row["admissions"],
             _display(row["seconds"], 1),
-        )
-        lines.append("| " + " | ".join(str(cell) for cell in cells) + " |")
+        ]
+        lines.append("| " + " | ".join(map(str, cells)) + " |")
     lines.extend(["", "### One-sentence rung summaries", ""])
     lines.extend(f"- {row['summary']}" for row in report["rungs"])
     lines.extend(
         [
             "",
-            "## Generalization gaps",
+            "## Raw accuracy diagnostics",
             "",
             (
                 f"Across tasks with both measurements, mean support minus held-out query accuracy was {_display(quality['support_query_gap_mean'])}. "
-                "Held-out query accuracy is the primary reported outcome; support accuracy measures search-time fitting and is not a substitute."
+                "These literal accuracy diagnostics are secondary to contract quality and do not establish generalization."
             ),
             "",
             "## Strategy usage",
@@ -494,7 +581,15 @@ def _markdown(report: dict[str, Any]) -> str:
             "",
         ]
     )
-    lines.extend(f"- `{name}`: {_display(seconds, 1)} seconds" for name, seconds in report["strategies"]["stage_seconds"].items())
+    lifecycle = report["resources"]["lifecycle_seconds"]
+    lines.append("Exclusive lifecycle timings:" if lifecycle else "Historical stage timings (may overlap):")
+    lines.extend(f"- `{name}`: {_display(seconds, 1)} seconds" for name, seconds in (lifecycle or report["strategies"]["stage_seconds"]).items())
+    lines.extend(["", "Completed strategy work:", ""])
+    for name, work in report["strategies"]["work"].items():
+        lines.append(
+            f"- `{name}`: {int(work.get('generations', 0))} generations; {int(work.get('preparation_steps', 0))} preparation steps; "
+            f"{int(work.get('evaluations', 0))} evaluations; {_display(work.get('seconds'), 1)} seconds."
+        )
     dataset_timing = report["resources"].get("dataset", {})
     if dataset_timing.get("pool_load_seconds") is not None:
         lines.append(f"- `task_pool_discovery`: {_display(dataset_timing['pool_load_seconds'], 1)} seconds")

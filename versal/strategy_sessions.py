@@ -20,6 +20,7 @@ import torch
 
 from versal.checkpoint import deserialize_rng, serialize_rng
 from versal.dataset.icarus import Task
+from versal.evaluation_evidence import evaluation_valid, fitness_order
 from versal.evolution.composition import (
     CompEdgeGene,
     CompNodeGene,
@@ -29,6 +30,7 @@ from versal.evolution.composition import (
     PortMap,
     comp_from_dict,
     comp_to_dict,
+    edge_storage_value_count,
     minimal_composition,
 )
 from versal.evolution.evolver import Assessed, EvolverState
@@ -48,7 +50,7 @@ def tensor_state(tensor: torch.Tensor) -> dict[str, Any]:
     Encode small optimizer tensors without pickle or lossy decimal conversion.
     """
     value = tensor.detach().cpu().contiguous()
-    return {"dtype": str(value.dtype).removeprefix("torch."), "shape": list(value.shape), "bytes": base64.b64encode(value.reshape(-1).view(torch.uint8).numpy().tobytes()).decode()}
+    return {"dtype": str(value.dtype).removeprefix("torch."), "shape": list(value.shape), "bytes": value.reshape(-1).view(torch.uint8).numpy().tobytes()}
 
 
 def restore_tensor(data: dict[str, Any]) -> torch.Tensor:
@@ -56,7 +58,7 @@ def restore_tensor(data: dict[str, Any]) -> torch.Tensor:
     Restore a tensor written by tensor_state.
     """
     dtype = getattr(torch, data["dtype"])
-    raw = bytearray(base64.b64decode(data["bytes"]))
+    raw = bytearray(base64.b64decode(data["bytes"]) if isinstance(data["bytes"], str) else data["bytes"])
     return torch.frombuffer(raw, dtype=dtype).clone().reshape(data["shape"]) if raw else torch.empty(data["shape"], dtype=dtype)
 
 
@@ -133,11 +135,11 @@ def restore_replay(rows: list[dict[str, Any]]) -> list[Any]:
     return replay
 
 
-def assessed_order(item: Any, runtime: StrategyRuntime) -> tuple[float, float, float]:
+def assessed_order(item: Any, runtime: StrategyRuntime) -> tuple[bool, float, float, float]:
     """
     Prefer task score, then expanded structure, independently of search fitness.
     """
-    return (runtime.metric_of(item), -float(item.metrics.get("expanded_complexity", 1e12)), float(item.metrics.get("weight_robustness", 0.0)))
+    return (evaluation_valid(item.metrics), runtime.metric_of(item), -float(item.metrics.get("expanded_complexity", 1e12)), float(item.metrics.get("weight_robustness", 0.0)))
 
 
 def freeze_composition(item: AssessedComposition, runtime: StrategyRuntime, task: Task) -> AssessedComposition:
@@ -221,6 +223,7 @@ class StrategySession:
             except TimeoutError:
                 result = StrategyResult(self.strategy.name, 0.0, 0, preparation_steps=1, skip_reason="support search reached its time limit")
         self.generations += result.generations_used
+        result.resource_metrics.update(getattr(self, "resource_metrics", {}))
         return result
 
     def _advance(self, runtime: StrategyRuntime) -> StrategyResult:
@@ -260,14 +263,22 @@ class DirectSession(StrategySession):
     def _adapter(self, runtime: StrategyRuntime) -> Any:
         return self.strategy._adapter(self.task, include_query=False)
 
+    def _compatible(self, genome: Genome) -> bool:
+        """
+        Match the receiving execution layout, rather than flattened contract widths.
+        """
+        return len(genome.input_ids) == self.adapter.n_inputs and len(genome.output_ids) == self.adapter.n_outputs
+
     def _seeds(self, runtime: StrategyRuntime, tracker: InnovationTracker) -> list[Genome]:
-        seeds = [_restamp_genome(genome, tracker) for genome in self.seed_genomes]
+        seeds = [_restamp_genome(genome, tracker) for genome in self.seed_genomes if self._compatible(genome)]
         self.seed_genomes = []
         for key in self.pending:
             entry = runtime.library.load(key)
             if entry.entry_type == MODULE and "field_template" not in entry.payload and entry.io == self.spec.io:
                 try:
-                    seeds.append(graft(entry, tracker))
+                    genome = graft(entry, tracker)
+                    if self._compatible(genome):
+                        seeds.append(genome)
                 except ValueError:
                     # Large recipes remain reusable as macros and composition vertices.
                     continue
@@ -288,6 +299,11 @@ class DirectSession(StrategySession):
                 )
                 for item in saved_state
             ]
+            for item in population:
+                if not self._compatible(item.genome):
+                    item.metrics["decode_failed"] = 1.0
+            if self.protected is not None and (not self._compatible(self.protected.genome) or not evaluation_valid(self.protected.metrics)):
+                self.protected = None
             self.state = EvolverState(
                 population,
                 InnovationTracker.from_dict(self.saved["innovations"]),
@@ -377,7 +393,7 @@ class DirectSession(StrategySession):
             self.state.generation += 1
         evolver._apply_novelty(population, self.state, self.adapter)
         self.state.population = population
-        self.state.best = max(population, key=lambda item: item.fitness)
+        self.state.best = max(population, key=fitness_order)
         if evolver.topology_tabu is not None:
             for item in assessed:
                 evolver.topology_tabu.observe_evaluated("module", genome_to_dict(item.genome))
@@ -390,6 +406,8 @@ class DirectSession(StrategySession):
         members = sorted(
             [*self.state.population, *([self.protected] if self.refining and self.protected is not None else [])], key=lambda item: assessed_order(item, runtime), reverse=True
         )
+        if not members or not evaluation_valid(members[0].metrics):
+            return StrategyResult(self.strategy.name, 0.0, 1, skip_reason="no valid evaluated candidate")
         best = members[0]
         verified = self.strategy.evolver.evaluate_only(best.genome, self.adapter)
         if runtime.accepted(verified) and (self.protected is None or assessed_order(verified, runtime) > assessed_order(self.protected, runtime)):
@@ -662,7 +680,9 @@ class CompositionSession(StrategySession):
         if not self.checked:
             checked = self.strategy.preflight_population(self.task, self.spec, runtime, budget=1, seed_comps=self.seed_comps)
             if isinstance(checked, StrategyResult):
-                self.skip_reason = "composition resource preflight declined"
+                self.resource_metrics.update(checked.resource_metrics)
+                if not (self.seed_comps or self.pending or self.population or self.work):
+                    self.skip_reason = "composition resource preflight declined"
             else:
                 self.resource_metrics = checked
             self.checked = True
@@ -670,14 +690,15 @@ class CompositionSession(StrategySession):
 
     def _seeds(self, runtime: StrategyRuntime) -> list[CompositionGenome]:
         tracker = runtime.state.comp_innovations
-        seeds = [_restamp_composition(comp, tracker) for comp in self.seed_comps]
+        seeds = [_restamp_composition(comp, tracker) for comp in self.seed_comps if runtime.loop.allow_composition_glue(sum(edge_storage_value_count(edge) for edge in comp.edges))]
         self.seed_comps = []
         for key in self.pending:
             entry = runtime.library.load(key)
             if entry.io != self.spec.io:
                 continue
             if entry.entry_type == COMPOSITION:
-                seeds.append(_restamp_composition(comp_from_dict(entry.payload), tracker))
+                if self._allowed(entry.payload, runtime):
+                    seeds.append(_restamp_composition(comp_from_dict(entry.payload), tracker))
             elif "field_template" not in entry.payload and len(self.spec.input_specs) == 1:
                 # A fixed identity wrapper preserves an offered expert's actual function.
                 source, module, target = (tracker.new_node_id() for _ in range(3))
@@ -706,7 +727,7 @@ class CompositionSession(StrategySession):
                     if genome is not None:
                         writebacks[ref] = _writeback(genome, inner)
         return {
-            "comp": comp_to_dict(item.comp),
+            "comp": comp_to_dict(item.comp, buffers=True),
             "metrics": dict(item.metrics),
             "fitness": item.fitness,
             "live_writebacks": {ref: genome_to_dict(genome) for ref, genome in writebacks.items()},
@@ -724,7 +745,17 @@ class CompositionSession(StrategySession):
 
     def _queue(self, phase: str, genes: list[CompositionGenome], train: bool | list[bool]) -> None:
         assert self.work is not None
-        self.work.update(phase=phase, queue=[comp_to_dict(comp) for comp in genes], cursor=0, assessed=[], train=train if isinstance(train, list) else [train] * len(genes))
+        self.work.update(
+            phase=phase, queue=[comp_to_dict(comp, buffers=True) for comp in genes], cursor=0, assessed=[], train=train if isinstance(train, list) else [train] * len(genes)
+        )
+
+    @staticmethod
+    def _allowed(payload: dict[str, Any], runtime: StrategyRuntime) -> bool:
+        """
+        Price pending and imported genes without decoding their parameter buffers.
+        """
+        values = sum(int(edge.get("glue_count", len(edge.get("glue_array", edge.get("glue", []))))) for edge in payload.get("edges", []))
+        return not runtime.should_shutdown() and runtime.loop.allow_composition_glue(values)
 
     def _advance_work(self, runtime: StrategyRuntime) -> tuple[bool, Any]:
         """
@@ -739,37 +770,70 @@ class CompositionSession(StrategySession):
                 self._queue("refresh", [loop._repair_refs(item.comp, state) for item in self.population], False)
             else:
                 stored = self.saved.get("population")
-                self.work["genes"] = [row["comp"] for row in stored] if stored else [comp_to_dict(comp) for comp in self._seeds(runtime)]
+                self.work["genes"] = [row["comp"] for row in stored] if stored else [comp_to_dict(comp, buffers=True) for comp in self._seeds(runtime)]
                 self.work["initial_train"] = not bool(stored)
         work = self.work
         local = copy.copy(state)
         local.species_champions = {int(key): genome_from_dict(genome) for key, genome in work["champions"].items()}
         if work["phase"] == "initialize":
+            work.setdefault("assessed", [])
+            work.setdefault("initial_generated", 0)
             for _ in range(loop.evolver.assessment_batch_size):
-                if len(work["genes"]) >= loop.comp_pop_size or runtime.should_stop() or runtime.should_shutdown():
-                    break
-                comp = minimal_composition(
-                    self.spec.input_specs,
-                    self.spec.output_ref,
-                    self.spec.output_width,
-                    state.comp_innovations,
-                    self.rng,
-                    glue_scale=loop.glue_scale,
-                    glue_rank=loop.glue_rank,
-                    glue_rank_threshold=loop.glue_rank_threshold,
-                    glue_storage=loop.glue_storage,
-                )
-                work["genes"].append(comp_to_dict(comp))
-            if len(work["genes"]) < loop.comp_pop_size:
+                if runtime.should_stop() or runtime.should_shutdown():
+                    return False, local
+                if "initial_candidate" not in work:
+                    if work["initial_generated"] >= loop.comp_pop_size:
+                        break
+                    if work["genes"]:
+                        payload = work["genes"].pop(0)
+                    else:
+                        values = self.strategy._initial_glue_values(self.spec, runtime, None)
+                        if not loop.allow_composition_glue(values):
+                            work["initial_generated"] = loop.comp_pop_size
+                            if not any(evaluation_valid(row["metrics"]) for row in work["assessed"]):
+                                self.skip_reason = "composition resource guard declined initial allocation"
+                            break
+                        comp = minimal_composition(
+                            self.spec.input_specs,
+                            self.spec.output_ref,
+                            self.spec.output_width,
+                            state.comp_innovations,
+                            self.rng,
+                            glue_scale=loop.glue_scale,
+                            glue_rank=loop.glue_rank,
+                            glue_rank_threshold=loop.glue_rank_threshold,
+                            glue_storage=loop.glue_storage,
+                        )
+                        payload = comp_to_dict(comp, buffers=True)
+                    work["initial_generated"] += 1
+                    if not self._allowed(payload, runtime):
+                        continue
+                    comp = loop._repair_refs(comp_from_dict(payload), local)
+                    if loop.topology_tabu is not None and work["assessed"] and not loop.topology_tabu.reserve("composition", comp_to_dict(comp)):
+                        continue
+                    work["initial_candidate"] = comp_to_dict(comp, buffers=True)
+                comp = comp_from_dict(work["initial_candidate"])
+                if not self._allowed(work["initial_candidate"], runtime):
+                    work.pop("initial_candidate")
+                    continue
+                item = loop.assess_composition(comp, self.spec, local, train=work["initial_train"])
+                if runtime.should_stop() or runtime.should_shutdown():
+                    return False, local
+                work["assessed"].append(self._pack_assessed(item, local))
+                work.pop("initial_candidate")
+                if loop.topology_tabu is not None:
+                    loop.topology_tabu.observe_evaluated("composition", comp_to_dict(item.comp))
+            if work["initial_generated"] < loop.comp_pop_size or "initial_candidate" in work:
                 return False, local
-            genes = [loop._repair_refs(comp_from_dict(row), local) for row in work.pop("genes")[: loop.comp_pop_size]]
-            if loop.topology_tabu is not None:
-                genes = genes[:1] + [comp for comp in genes[1:] if loop.topology_tabu.reserve("composition", comp_to_dict(comp))]
-            self._queue("initial", genes, work.pop("initial_train"))
+            self.population = [self._unpack_assessed(row) for row in work["assessed"]]
+            return True, local
         for _ in range(loop.evolver.assessment_batch_size):
             if work["cursor"] >= len(work["queue"]) or runtime.should_stop() or runtime.should_shutdown():
                 break
             index = work["cursor"]
+            if not self._allowed(work["queue"][index], runtime):
+                work["cursor"] += 1
+                continue
             item = loop.assess_composition(comp_from_dict(work["queue"][index]), self.spec, local, train=work["train"][index])
             if runtime.should_stop() or runtime.should_shutdown():
                 return False, local
@@ -792,6 +856,8 @@ class CompositionSession(StrategySession):
             self._queue("imports", self._seeds(runtime)[:2], True)
             return False, local
         self.population = sorted([*self.population, *assessed], key=lambda item: assessed_order(item, runtime), reverse=True)[: loop.comp_pop_size]
+        if not self.population:
+            return True, local
         elite_items, elites, carried, children = loop.prepare_compositions(self.population, local)
         if loop.topology_tabu is not None:
             carried = [*elite_items, *carried]
@@ -803,6 +869,7 @@ class CompositionSession(StrategySession):
     def _advance(self, runtime: StrategyRuntime) -> StrategyResult:
         loop, state = runtime.loop, runtime.state
         evaluations, steps = loop.work_evaluations, loop.work_optimizer_steps
+        refusals = loop.work_resource_refusals
         loop.evolver.deadline = runtime.deadline
         loop.evolver.deadline_exceeded = runtime.deadline_exceeded
         previous_tabu = loop.topology_tabu
@@ -813,7 +880,11 @@ class CompositionSession(StrategySession):
             complete, local = self._advance_work(runtime)
             if not complete:
                 return StrategyResult("composition", 0.0, 0, preparation_steps=1)
-            best = max([*self.population, *([self.protected] if self.refining and self.protected is not None else [])], key=lambda item: assessed_order(item, runtime))
+            valid = [item for item in self.population if evaluation_valid(item.metrics)]
+            if not valid:
+                self.work = None
+                return StrategyResult("composition", 0.0, 0, skip_reason=self.skip_reason or "no valid evaluated composition", resource_metrics=dict(self.resource_metrics))
+            best = max([*valid, *([self.protected] if self.refining and self.protected is not None else [])], key=lambda item: assessed_order(item, runtime))
             loop._restore_champion_net(best, self.spec, local)
             frozen = freeze_composition(best, replace(runtime, state=local), self.task)
             verified = loop.assess_composition(frozen.comp, self.spec, state, train=False)
@@ -841,6 +912,7 @@ class CompositionSession(StrategySession):
                 representation="composition",
             )
         finally:
+            self.resource_metrics["composition_resource_refusals"] = self.resource_metrics.get("composition_resource_refusals", 0.0) + loop.work_resource_refusals - refusals
             self.evaluations += loop.work_evaluations - evaluations
             self.optimizer_steps += loop.work_optimizer_steps - steps
             loop.topology_tabu = previous_tabu
@@ -848,10 +920,10 @@ class CompositionSession(StrategySession):
     def state_dict(self) -> dict[str, Any]:
         data = super().state_dict()
         data["work"] = self.work
-        data["seed_comps"] = [comp_to_dict(comp) for comp in self.seed_comps]
+        data["seed_comps"] = [comp_to_dict(comp, buffers=True) for comp in self.seed_comps]
         data["innovations"] = self.innovations.to_dict() if self.innovations is not None else None
         data["protected"] = (
-            {"comp": comp_to_dict(self.protected.comp), "metrics": self.protected.metrics, "fitness": self.protected.fitness} if self.protected is not None else None
+            {"comp": comp_to_dict(self.protected.comp, buffers=True), "metrics": self.protected.metrics, "fitness": self.protected.fitness} if self.protected is not None else None
         )
         if not self.population:
             return {**self.saved, **data}

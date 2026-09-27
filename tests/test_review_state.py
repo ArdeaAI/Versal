@@ -29,7 +29,7 @@ def test_compact_checkpoint_preserves_values_rng_and_legacy(tmp_path):
     restored = read_checkpoint(tmp_path)
     assert restored == payload
     assert deserialize_rng(restored["rng"]).gauss(0, 1) == rng.gauss(0, 1)
-    archive = tmp_path / "roundtrip.npz"
+    archive = tmp_path / "roundtrip.json"
     write_archive(archive, payload)
     digest = file_digest(archive)
     write_archive(archive, payload)
@@ -157,7 +157,7 @@ def test_time_limit_during_discovery_writes_a_resumable_checkpoint(tmp_path, mon
 
 def test_compact_storage_preserves_sparse_columns_and_canonical_order(tmp_path):
     rows = [{"id": i, "weight": i / 13, **({"tie": 0} if i % 2 else {})} for i in range(100)]
-    path = tmp_path / "sparse.npz"
+    path = tmp_path / "sparse.json"
     write_archive(path, {"rows": rows, "z": 3})
     digest = file_digest(path)
     assert read_archive(path) == {"rows": rows, "z": 3}

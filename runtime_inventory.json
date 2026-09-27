@@ -578,9 +578,19 @@
       "path": "<library_dir>/search/<task>-<sha256>.json.gz"
     },
     {
-      "access": "read-write",
-      "condition": "typed-array population, partial work, RNG, and topology snapshots",
+      "access": "read",
+      "condition": "legacy version-one embedded-manifest population snapshots",
       "path": "<library_dir>/search/<task>-<sha256>.npz"
+    },
+    {
+      "access": "read-write",
+      "condition": "immutable population, pending work, and RNG metadata",
+      "path": "<library_dir>/search/<task>-<sha256>.json"
+    },
+    {
+      "access": "read-write",
+      "condition": "standard NumPy arrays referenced by search snapshot JSON",
+      "path": "<library_dir>/search/<task>.snapshot.<digest>.npz"
     },
     {
       "access": "read-write",

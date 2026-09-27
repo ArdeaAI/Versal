@@ -174,7 +174,7 @@ def comp_topological_order(comp: CompositionGenome) -> list[int]:
     return order
 
 
-def comp_to_dict(comp: CompositionGenome) -> dict[str, Any]:
+def comp_to_dict(comp: CompositionGenome, *, buffers: bool = False) -> dict[str, Any]:
     def edge_to_dict(edge: CompEdgeGene) -> dict[str, Any]:
         encoded: dict[str, Any] = {
             "in": edge.in_id,
@@ -186,7 +186,10 @@ def comp_to_dict(comp: CompositionGenome) -> dict[str, Any]:
         if edge.port_map is not None:
             encoded["port_map"] = [{"source_start": run.source_start, "target_start": run.target_start, "length": run.length} for run in edge.port_map.runs]
         if isinstance(edge.glue, array):
-            encoded["glue_f32_b64"] = base64.b64encode(memoryview(edge.glue).cast("B")).decode("ascii")
+            if buffers:
+                encoded["glue_array"] = edge.glue
+            else:
+                encoded["glue_f32_b64"] = base64.b64encode(memoryview(edge.glue).cast("B")).decode("ascii")
             encoded["glue_count"] = len(edge.glue)
         else:
             encoded["glue"] = list(edge.glue)
@@ -203,6 +206,8 @@ def comp_to_dict(comp: CompositionGenome) -> dict[str, Any]:
 
 def comp_from_dict(data: dict[str, Any]) -> CompositionGenome:
     def edge_glue(value: dict[str, Any]) -> GlueValues:
+        if "glue_array" in value:
+            return array("f", value["glue_array"])
         payload = value.get("glue_f32_b64")
         if payload is None:
             return tuple(float(item) for item in value.get("glue", []))
@@ -567,6 +572,7 @@ class CompMutationContext:
     glue_rank: int = 0
     glue_rank_threshold: int = 0
     glue_storage: str = "tuple"
+    allow_glue: Callable[[int], bool] | None = None
 
 
 CompMutator = Callable[..., CompositionGenome]
@@ -710,11 +716,18 @@ def add_module_node(comp: CompositionGenome, ctx: CompMutationContext, *, rng: r
     candidates = [t for t in targets if t != source_id and not comp_would_create_cycle(child, source_id, t)]
     if not candidates:
         return comp
+    target_id = rng.choice(candidates)
+    required = sum(edge_storage_value_count(edge) for edge in child.edges) + sum(
+        glue_value_count(a, b, glue_rank=ctx.glue_rank, glue_rank_threshold=ctx.glue_rank_threshold)
+        for a, b in [(child.nodes[source_id].out_width, spec.in_width), (spec.out_width, child.nodes[target_id].in_width)]
+    )
+    if ctx.allow_glue is not None and not ctx.allow_glue(required):
+        return comp
     add_module_between(
         child,
         spec,
         source_id,
-        rng.choice(candidates),
+        target_id,
         ctx.innovations,
         rng,
         glue_rank=ctx.glue_rank,
@@ -753,6 +766,11 @@ def add_comp_edge(comp: CompositionGenome, ctx: CompMutationContext, *, rng: ran
         for target in targets:
             if source == target or child.has_edge(source, target) or comp_would_create_cycle(child, source, target):
                 continue
+            required = sum(edge_storage_value_count(edge) for edge in child.edges) + glue_value_count(
+                child.nodes[source].out_width, child.nodes[target].in_width, glue_rank=ctx.glue_rank, glue_rank_threshold=ctx.glue_rank_threshold
+            )
+            if ctx.allow_glue is not None and not ctx.allow_glue(required):
+                return comp
             glue, rank = _glue_for(
                 child.nodes[source].out_width,
                 child.nodes[target].in_width,
@@ -846,6 +864,11 @@ def bypass_module(comp: CompositionGenome, ctx: CompMutationContext, *, rng: ran
     del child.nodes[target]
     child.edges = [edge for edge in child.edges if edge.in_id != target and edge.out_id != target]
     if not child.has_edge(source, destination) and not comp_would_create_cycle(child, source, destination):
+        required = sum(edge_storage_value_count(edge) for edge in child.edges) + glue_value_count(
+            child.nodes[source].out_width, child.nodes[destination].in_width, glue_rank=ctx.glue_rank, glue_rank_threshold=ctx.glue_rank_threshold
+        )
+        if ctx.allow_glue is not None and not ctx.allow_glue(required):
+            return comp
         glue, rank = _glue_for(
             child.nodes[source].out_width,
             child.nodes[destination].in_width,
@@ -864,6 +887,8 @@ class CompMutationPipeline:
 
     def __call__(self, comp: CompositionGenome, ctx: CompMutationContext, *, rng: random.Random) -> CompositionGenome:
         for operator in self.operators:
+            if ctx.allow_glue is not None and not ctx.allow_glue(sum(edge_storage_value_count(edge) for edge in comp.edges)):
+                break
             comp = operator(comp, ctx, rng=rng)
         return comp
 
