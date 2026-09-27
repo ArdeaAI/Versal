@@ -569,13 +569,18 @@
     },
     {
       "access": "write",
-      "condition": "routed expert set changes",
+      "condition": "routed experts, traffic, contracts, or saved task solutions change",
       "path": "<library_dir>/images/overmind.png"
     },
     {
       "access": "write",
       "condition": "full overmind portrait is written; retired experts are compacted out",
       "path": "<library_dir>/images/overmind_pruned.png"
+    },
+    {
+      "access": "write",
+      "condition": "contract-focused PNGs and their derived index refresh when saved solution scenes change",
+      "path": "<library_dir>/images/paths/"
     },
     {
       "access": "write",

@@ -872,7 +872,8 @@ class RouterService:
         return [name for _value, name in sorted(zip(projection, names), key=lambda pair: pair[0])]
 
     def render_overmind(self) -> None:
-        """Draw historical and current-only eight-column overmind portraits.
+        """
+        Draw historical and current-only eight-column overmind portraits.
 
         Route-evicted experts remain in the full image as retired historical cards while the
         pruned companion omits them. Refreshed on structural, adapter, or observed-traffic
@@ -880,6 +881,13 @@ class RouterService:
         """
         if self.image_dir is None:
             return
+        from versal.rendering_solutions import collect_solution_paths
+
+        try:
+            solution_paths = collect_solution_paths(self.library)
+        except Exception as error:
+            logger.debug("overmind solution evidence unavailable: %s", error)
+            solution_paths = ()
         current_keys = {self.net._vertices[name].original_key for name in self.net._vertex_order}
         vertices = tuple((self.net._vertices[name].original_key, name in self.net._retired) for name in self.net._vertex_order) + tuple(
             (key, True) for key in sorted(self.evicted) if key not in current_keys
@@ -891,8 +899,9 @@ class RouterService:
             tuple(sorted((name, round(value, 12)) for name, value in self.usage_totals.items())),
             tuple(sorted((name, tuple(round(value, 12) for value in values)) for name, values in self.step_usage_totals.items())),
             tuple(sorted((source, tuple(sorted((target, round(value, 12)) for target, value in row.items()))) for source, row in self.transition_totals.items())),
+            solution_paths,
         )
-        if not vertices:
+        if not vertices and not solution_paths:
             self._rendered_signature = signature
             return
         if signature == self._rendered_signature:
@@ -966,6 +975,7 @@ class RouterService:
                 max_steps=self.net.max_steps,
                 pathways=self._pathways(ordered_names),
                 traffic_observed=bool(self.step_usage_totals or self.transition_totals),
+                solution_paths=solution_paths,
             )
             # The view is a full snapshot; only the matplotlib draw rides the shared render thread.
             submit_render(render_overmind, self.image_dir / "overmind.png", view, library=self.library, max_inline_depth=self.max_inline_depth)
@@ -1251,7 +1261,8 @@ class RoutedStrategy:
                 edge_bias=self.edge_bias,
                 persist_dir=(Path(self.library_dir) / "router") if self.persist else None,
                 persist_strict=self.persist_strict,
-                image_dir=(Path(self.library_dir) / "images") if self.render else None,
+                # The runtime may supply an isolated library despite a default config path.
+                image_dir=(library.root / "images") if self.render else None,
                 lazy_residency=self.lazy_residency,
                 lifecycle_enabled=self.lifecycle_enabled,
                 route_patience_tasks=self.route_patience_tasks,

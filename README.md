@@ -156,9 +156,15 @@ Every new run creates `results/<timestamp>_orchestrated/`. Its durable boundary 
 
 The library stores modules, compositions, routing state, grammar state, lifecycle metadata, and
 network renders. `library/images/overmind.png` preserves live and retired routing history, while
-`library/images/overmind_pruned.png` shows only the current live set.
+`library/images/overmind_pruned.png` removes retired routing cards. Both can include labeled saved-solution cards that are outside the active router; those cards do not count as router experts.
 
 The terminal keeps the best support score fixed at the left of its live status line, with the current activity updating beside it. Completed result boxes stay in scrollback; add `--verbose` to retain individual stage messages too. Network PNGs use a dark, organic style with small nodes, fine connections, and compact legends. Overmind portraits retain usage percentages and stone/retired labels; the recorded JSON holds the detailed experiment data.
+
+Large portraits keep their native drawing resolution through antialiased tiles. Nested networks pack into balanced rows, and crowded overmind input/output feeds share thin paths around the expert cards while internal wiring and the displayed routing transitions stay visible. Negative connections are rust red, nested-network links are orange, and macros remain purple. These are visual summaries intended for an overview and closer inspection by zooming; the rendering does not alter evolved networks or routing state.
+
+Labeled solution paths connect each input contract through its saved task winner to the output contract. Matching path IDs distinguish different tasks with the same input/output shape. Solid traces identify accepted winners; dashed traces identify the best saved unaccepted attempts, with their support/selection score and validation status shown beside the image. These describe saved executable wiring, separately from the faint pooled router traffic; a saved network's score does not establish the score of its router-wrapped execution. Missing sources are labeled without inventing a through-path.
+
+Overmind rendering also writes one focused PNG per contract pair under `library/images/paths/`, with selected networks expanded and nearby router context faded. The derived `paths/index.json` lists the paths and caches their scene fingerprints; unchanged focused images are retained. Live and offline renders read the same saved winner evidence, without loading population tensors or router weights for selection. The older search format remains readable; future search indexes also carry a small support-only rendering summary. `uv run render --metadata-overmind` refreshes the portraits and focused images from the existing library.
 
 Interleaved populations live in compressed immutable snapshots under `library/search/`, indexed by the full support data contract, configuration, and seed. Inactive tasks stay on disk. Rolling checkpoints capture the snapshot index and RNG state; garbage collection protects the current incumbents and population dependencies. Resume requires the corresponding library as well as the run directory.
 

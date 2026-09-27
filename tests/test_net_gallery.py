@@ -297,6 +297,8 @@ def test_render_overmind_from_metadata_builds_traffic_view_without_rendering(tmp
     ]
 
     class MetadataLibrarySpy:
+        root = tmp_path
+
         def summaries(self, *, include_retired: bool = False) -> list[dict[str, Any]]:
             assert include_retired is True
             return summaries

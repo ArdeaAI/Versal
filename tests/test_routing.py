@@ -36,6 +36,26 @@ def _task_view(net: RoutedNet, task: Task) -> tuple[RoutedTaskView, torch.Tensor
     return RoutedTaskView(net, input_key=input_key, head_key=head_key, support_input=x), x, io["output"]["width"]
 
 
+def test_strategy_renders_inside_actual_library_without_overwriting_configured_images(tmp_path: Path, xor_task: Task, solving_genome: Genome) -> None:
+    from versal.routing import RoutedStrategy
+
+    library = _seed_library(tmp_path / "isolated", xor_task, solving_genome)
+    configured = tmp_path / "other-library"
+    images = configured / "images"
+    images.mkdir(parents=True)
+    for name in ("overmind.png", "overmind_pruned.png"):
+        (images / name).write_bytes(b"existing experiment portrait")
+    strategy = RoutedStrategy(library_dir=str(configured), d_model=8, top_k=1, max_steps=1, persist=False)
+    service = strategy._service(library)
+    service.sync()
+
+    assert service.image_dir == library.root / "images"
+    assert service.image_dir is not None
+    for name in ("overmind.png", "overmind_pruned.png"):
+        assert (service.image_dir / name).is_file()
+        assert (images / name).read_bytes() == b"existing experiment portrait"
+
+
 def test_routed_forward_shape_across_signatures(tmp_path: Path, xor_task: Task, decomposable_task: Task, solving_genome: Genome) -> None:
     torch.manual_seed(0)
     library = _seed_library(tmp_path, xor_task, solving_genome, with_composition=True)

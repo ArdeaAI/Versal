@@ -216,6 +216,13 @@ class InterleavedSearch:
             "incumbent": state.incumbent["key"] if state.incumbent else None,
             "protect": sorted(references),
             "encounters": state.encounters,
+            # Rendering reads support evidence without decompressing population/optimizer state.
+            "render_evidence": {
+                "incumbent": state.incumbent,
+                "frontier": state.frontier,
+                "metric_epsilon": self.owner.refine_metric_epsilon,
+                "robustness_epsilon": self.owner.refine_robustness_epsilon,
+            },
         }
         temporary = self.root / "index.tmp"
         temporary.write_text(json.dumps(self.index, sort_keys=True))

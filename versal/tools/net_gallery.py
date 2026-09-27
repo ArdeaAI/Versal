@@ -170,10 +170,13 @@ def render_overmind_from_metadata(
     *,
     max_inline_depth: int = DEFAULT_MAX_INLINE_DEPTH,
 ) -> Path:
-    """Render persisted traffic without loading the router's potentially large tensor state."""
+    """
+    Render persisted traffic and saved solution paths without loading router tensors.
+    """
     import json
 
     from versal.rendering import OvermindVertex, OvermindView, overmind_vertex_label, render_overmind
+    from versal.rendering_solutions import collect_solution_paths
     from versal.routing import mean_firing_step, overmind_vertex_order, sanitize_key
 
     meta = json.loads(metadata_path.read_text())
@@ -239,6 +242,7 @@ def render_overmind_from_metadata(
         max_steps=int(meta["max_steps"]),
         pathways=_metadata_pathways(ordered_names, meta.get("transition_totals", {})),
         traffic_observed=bool(meta.get("step_usage_totals") or meta.get("transition_totals")),
+        solution_paths=collect_solution_paths(library),
     )
     return render_overmind(out_path, view, library=library, **_depth_kwargs(max_inline_depth))
 

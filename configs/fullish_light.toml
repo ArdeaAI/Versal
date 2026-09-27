@@ -12,11 +12,11 @@ experiment = "orchestrated_overmind_fullish_lite"
 machine = "MonadMetal"
 
 [schedule]
-tasks_per_rung = 3
+tasks_per_rung = 2
 rungs = "all"
 
 [orchestrator]
-tasks = 54
+tasks = 36
 max_task_seconds = 1000
 max_total_task_seconds = 3600
 decompose_first_above = "adaptive"

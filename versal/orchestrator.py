@@ -1447,7 +1447,9 @@ class Orchestrator:
         return None
 
     def finish_root_task(self, attempt: Attempt | None) -> list[str]:
-        """Advance lifecycle state after a durable root task and annotate its operational record."""
+        """
+        Advance lifecycle state after a durable root task and annotate its operational record.
+        """
 
         retired = self.library.finish_root_task()
         if retired and "library_inactivity_retired" in self.counters:
@@ -1464,6 +1466,12 @@ class Orchestrator:
                         include_compositions=bool(getattr(strategy, "include_compositions", True)),
                         exclude_temporal=bool(getattr(strategy, "exclude_temporal", True)),
                     )
+        # Admission can change the best saved solution after the router's final evaluation.
+        # Refresh only its portrait here; do not register experts or alter routing parameters.
+        for name, strategy in self.strategies:
+            service = getattr(strategy, "service", None)
+            if name == "routed" and service is not None:
+                service.render_overmind()
         return retired
 
     @staticmethod
