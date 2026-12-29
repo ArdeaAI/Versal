@@ -380,13 +380,18 @@ def test_spatial_population_resume_and_growth(tmp_path, xor_task):
     restored = SpatialSession(strategy, xor_task, spec, seed=7, saved=saved)
     restored.advance(runtime)
     assert restored.state_dict() == session.state_dict()
+    for _ in range(2):
+        session.advance(runtime)
+        restored.advance(runtime)
+    assert restored.state_dict() == session.state_dict()
     genome = session.state.population[0].genome
     ctx = MutationContext(InnovationTracker.from_genomes([genome]), ["tanh", "sin"], "tanh")
     grown = add_node(genome, ctx, rng=random.Random(1), prob=1)
     assert len(grown.hidden_ids) == len(genome.hidden_ids) + 1
 
 
-def test_example_microbatches_preserve_the_full_support_gradient():
+@pytest.mark.parametrize("balanced", [False, True])
+def test_example_microbatches_preserve_the_full_support_gradient(balanced):
     small = task((3, 4), (Axis.HEIGHT, Axis.WIDTH))
     large = task((5, 7), (Axis.HEIGHT, Axis.WIDTH))
     support = small.support + large.support
@@ -396,6 +401,10 @@ def test_example_microbatches_preserve_the_full_support_gradient():
     support[0] = (source, replace(target, mask=mask))
     value = Task(small.meta, support, [])
     adapter = SpatialTaskAdapter(value)
+    if balanced:
+        from versal.objectives import LearningPolicy
+
+        adapter.encoded = replace(adapter.encoded, learning_policy=LearningPolicy(objective="contract_balanced_v1", scoring_version=2))
     genome = recipe(value)
     full = adapter.decode(genome)
     full.microbatch_size = 128

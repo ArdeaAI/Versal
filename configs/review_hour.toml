@@ -18,6 +18,18 @@ tasks_per_rung = 2
 tasks = 36
 max_task_seconds = 90
 max_total_task_seconds = 90
+scoring_version = 2
+scoped_acceptance = true
+scoped_baseline_margin = 0.005
+
+[orchestrator.objective]
+kind = "contract_balanced_v1"
+smoothing = 1.0
+weight_cap = 20.0
+min_scale = 0.000001
+
+[orchestrator.cross_validation]
+policy_version = 3
 
 [orchestrator.direct]
 pop_size = 16

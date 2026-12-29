@@ -78,7 +78,13 @@ def _build_default(*, min_metric: float = 0.0, min_robustness: float = 0.0, per_
             return AdmissionDecision(admit=False, reason=f"metric {metric:.3f} below min_metric {min_metric}")
         if robustness < min_robustness:
             return AdmissionDecision(admit=False, reason=f"robustness {robustness:.3f} below min_robustness {min_robustness}")
-        group = [row for row in library.signature_group(entry_type, io) if row.get("policy_versions") == provenance.get("policy_versions")]
+        group = [
+            row
+            for row in library.signature_group(entry_type, io)
+            if row.get("policy_versions") == provenance.get("policy_versions")
+            and row.get("acceptance_scope", "full_contract") == provenance.get("acceptance_scope", "full_contract")
+            and (provenance.get("acceptance_scope") != "observed_labels" or row.get("observed_labels", []) == provenance.get("observed_labels", []))
+        ]
         if len(group) < per_signature_cap:
             return AdmissionDecision(admit=True)
         worst = min(group, key=lambda summary: (summary["weight_robustness"], summary["accepted_metric"]))
@@ -111,7 +117,13 @@ def _build_archive(*, min_metric: float = 0.0, min_robustness: float = 0.0, per_
             return AdmissionDecision(admit=False, reason=f"robustness {robustness:.3f} below min_robustness {min_robustness}")
         candidate = (robustness, metric)
         behavior = list(provenance.get("behavior", []))
-        group = [row for row in library.signature_group(entry_type, io) if row.get("policy_versions") == provenance.get("policy_versions")]
+        group = [
+            row
+            for row in library.signature_group(entry_type, io)
+            if row.get("policy_versions") == provenance.get("policy_versions")
+            and row.get("acceptance_scope", "full_contract") == provenance.get("acceptance_scope", "full_contract")
+            and (provenance.get("acceptance_scope") != "observed_labels" or row.get("observed_labels", []) == provenance.get("observed_labels", []))
+        ]
         niche = [summary for summary in group if list(summary.get("behavior", [])) == behavior]
         retire: tuple[str, ...] = ()
         if len(niche) >= per_niche_cap:
@@ -554,7 +566,8 @@ class ModuleLibrary:
         metadata (an entry is as good as its best verified admission) and recording the readmission."""
         if entry_type not in (MODULE, COMPOSITION):
             raise ValueError(f"unknown entry_type {entry_type!r}")
-        from versal.scoring import POLICY_VERSIONS
+        from versal.objectives import ACTIVE_POLICY
+        from versal.scoring import policy_versions
 
         provenance = dict(provenance)
         own = getattr(self, "training_fingerprints", None)
@@ -568,7 +581,7 @@ class ModuleLibrary:
             provenance.update(
                 training_fingerprints=sorted(fingerprints),
                 training_provenance_complete=complete,
-                policy_versions=dict(POLICY_VERSIONS),
+                policy_versions=provenance.get("policy_versions", policy_versions(ACTIVE_POLICY.get())),
                 training_history={"count": len(self._training_history), "sha256": self._training_digests[-1]},
             )
         serialized = json.dumps(payload, sort_keys=True)
@@ -592,6 +605,8 @@ class ModuleLibrary:
             "accepted_metric": float(provenance.get("accepted_metric", 0.0)),
             "weight_robustness": float(provenance.get("weight_robustness", 0.0)),
             "validation_status": provenance.get("validation_status", "legacy_unverified"),
+            "acceptance_scope": provenance.get("acceptance_scope", "full_contract"),
+            "observed_labels": list(provenance.get("observed_labels", [])),
             "cv_pass_fraction": float(provenance.get("cv_pass_fraction", 0.0)),
             "retired": False,
             "dependency": bool(provenance.get("dependency", False)),
@@ -610,10 +625,23 @@ class ModuleLibrary:
         summary = self._index[key]
         entry = self.load(key)
         old_training_complete = self.training_exposure(entry.provenance)[1]
-        if summary.get("policy_versions") != provenance.get("policy_versions"):
+        scope_changed = (summary.get("acceptance_scope", "full_contract"), summary.get("observed_labels", [])) != (
+            provenance.get("acceptance_scope", "full_contract"),
+            provenance.get("observed_labels", []),
+        )
+        if summary.get("policy_versions") != provenance.get("policy_versions") or (scope_changed and provenance.get("validation_status") in {"passed", "exhaustive"}):
             historical = {
                 name: entry.provenance.get(name)
-                for name in ("policy_versions", "accepted_metric", "weight_robustness", "validation_status", "cv_pass_fraction", "validation_training_fingerprints")
+                for name in (
+                    "policy_versions",
+                    "accepted_metric",
+                    "weight_robustness",
+                    "validation_status",
+                    "cv_pass_fraction",
+                    "validation_training_fingerprints",
+                    "acceptance_scope",
+                    "observed_labels",
+                )
             }
             entry.provenance.setdefault("policy_history", []).append(historical)
             for name in ("accepted_metric", "weight_robustness", "cv_pass_fraction"):
@@ -625,7 +653,16 @@ class ModuleLibrary:
             entry.provenance["validation_status"] = summary["validation_status"]
             entry.provenance.pop("validation_training_fingerprints", None)
         if provenance.get("validation_status") in {"passed", "exhaustive"}:
-            entry.provenance.update({name: provenance[name] for name in ("validation_status", "validation_training_fingerprints", "cv_pass_fraction") if name in provenance})
+            evidence = {
+                name: provenance[name]
+                for name in ("validation_status", "validation_training_fingerprints", "cv_pass_fraction", "acceptance_scope", "observed_labels", "policy_versions")
+                if name in provenance
+            }
+            history = entry.provenance.setdefault("validation_evidence", [])
+            if evidence not in history:
+                history.append(evidence)
+            entry.provenance.update(evidence)
+            summary.update({name: provenance[name] for name in ("acceptance_scope", "observed_labels") if name in provenance})
         summary["accepted_metric"] = max(float(summary.get("accepted_metric", 0.0)), float(provenance.get("accepted_metric", 0.0)))
         summary["weight_robustness"] = max(float(summary.get("weight_robustness", 0.0)), float(provenance.get("weight_robustness", 0.0)))
         if provenance.get("validation_status") in {"passed", "exhaustive"}:

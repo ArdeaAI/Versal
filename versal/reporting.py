@@ -20,7 +20,7 @@ from typing import Any, Iterable
 from versal.quality_reporting import quality_evidence
 from versal.utils.files import file_sha256
 
-REPORT_SCHEMA_VERSION = 2
+REPORT_SCHEMA_VERSION = 3
 RUNG_FIELDS = (
     "rung",
     "task_count",
@@ -31,6 +31,7 @@ RUNG_FIELDS = (
     "quality_max",
     "baseline_mean",
     "quality_gain_mean",
+    "support_label_coverage",
     "validation_statuses",
     "query_count",
     "query_coverage",
@@ -40,6 +41,8 @@ RUNG_FIELDS = (
     "support_maximum",
     "support_mean",
     "accepted_outcomes",
+    "full_contract_acceptances",
+    "scoped_acceptances",
     "failures",
     "admissions",
     "seconds",
@@ -151,6 +154,15 @@ def _quality_summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "quality_max": comparable.get("max"),
         "baseline_mean": comparable.get("baseline_mean"),
         "quality_gain_mean": comparable.get("gain_mean"),
+        "support_label_coverage": ", ".join(
+            sorted(
+                {
+                    f"{int(item['observed_classes'])}/{int(item['declared_classes'])}"
+                    for row in rows
+                    if (item := _row_quality(row, "support")).get("observed_classes") is not None and item.get("declared_classes") is not None
+                }
+            )
+        ),
         "validation_statuses": dict(Counter(row.get("validation_status", "not_run") for row in rows)),
     }
 
@@ -174,18 +186,32 @@ def _first_occurrences(tasks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return output
 
 
-def _sentence(rung: int, task_count: int, query_values: list[float], support_values: list[float], failures: int) -> str:
-    if not query_values:
-        return f"Rung {rung} recorded {task_count} task(s), but no held-out query accuracy was available; {failures} task(s) failed."
-    high = max(query_values)
-    mean = sum(query_values) / len(query_values)
-    support_mean = _mean(support_values)
-    if support_mean is None:
-        gap = "support coverage was unavailable"
-    else:
-        difference = support_mean - mean
-        gap = f"the mean support-to-query gap was {difference:.4f}"
-    return f"Rung {rung} covered {len(query_values)}/{task_count} held-out queries (mean {mean:.4f}, best {high:.4f}); {gap}, with {failures} failure(s)."
+def _validation_events(row: dict[str, Any]) -> list[dict[str, Any]]:
+    """
+    Keep candidate validation separate from other validation performed in the task.
+    """
+    events = []
+    for strategy, evidence in (row.get("strategy_evidence") or {}).items():
+        recorded = evidence.get("validation_events")
+        if recorded is None:
+            recorded = [evidence["last_validation"]] if evidence.get("last_validation") else []
+        events.extend({"strategy": strategy, **event} for event in recorded)
+    if not events and row.get("validation_status", "not_run") not in {"not_run", "disabled"}:
+        events.append({key: row.get(key) for key in ("candidate_id", "strategy", "validation_status", "validation_metrics")})
+    return events
+
+
+def _sentence(rung: int, rows: list[dict[str, Any]], failures: int) -> str:
+    groups = _quality_groups(rows)
+    parts = []
+    for name, group in groups.items():
+        if group["mean"] is not None:
+            parts.append(
+                f"{name}: {group['defined_count']}/{group['task_count']} defined, mean {group['mean']:.4f}, best {group['max']:.4f}, baseline {_display(group['baseline_mean'])}"
+            )
+        else:
+            parts.append(f"{name}: no defined, comparable held-out quality")
+    return f"Rung {rung}: {'; '.join(parts) or 'no evaluated tasks'}; {failures} failed attempt(s)."
 
 
 def _rung_rows(tasks: list[dict[str, Any]], configured_rungs: Iterable[Any]) -> list[dict[str, Any]]:
@@ -226,7 +252,9 @@ def _rung_rows(tasks: list[dict[str, Any]], configured_rungs: Iterable[Any]) -> 
                 "failures": failures,
                 "admissions": sum(len(row.get("new_library_keys", [])) for row in rows if isinstance(row.get("new_library_keys", []), list)),
                 "seconds": sum(_finite(row.get("seconds")) or 0.0 for row in rows),
-                "summary": _sentence(rung, len(rows), query_values, support, failures),
+                "summary": _sentence(rung, rows, failures),
+                "full_contract_acceptances": sum(row.get("outcome") in ACCEPTED_OUTCOMES and row.get("acceptance_scope", "full_contract") == "full_contract" for row in rows),
+                "scoped_acceptances": sum(row.get("outcome") in ACCEPTED_OUTCOMES and row.get("acceptance_scope") == "observed_labels" for row in rows),
             }
         )
     return output
@@ -237,6 +265,15 @@ def _read_optional_json(path: Path) -> Any | None:
         return json.loads(path.read_text()) if path.is_file() else None
     except (OSError, ValueError):
         return None
+
+
+def _routed_exercised(row: dict[str, Any]) -> bool:
+    work = row.get("strategy_work")
+    if work:
+        return (work.get("routed") or {}).get("evaluations", 0) > 0
+    evidence = (row.get("strategy_evidence") or {}).get("routed") or {}
+    latest = (evidence.get("latest") or {}).get("strategy_metrics") or {}
+    return bool(evidence.get("distillation_events")) or "router_score" in latest or "router_score" in (row.get("strategy_metrics") or {})
 
 
 def build_run_report(run_dir: Path, library: Path | None = None) -> dict[str, Any]:
@@ -327,8 +364,26 @@ def build_run_report(run_dir: Path, library: Path | None = None) -> dict[str, An
     revisit_slots = int(task_pool.get("revisit_slots", max(0, tasks_to_run - unique_pool_references)) or 0)
     repeated_attempts = len(tasks) - len(first_occurrences)
     counters = summary.get("counters") if isinstance(summary.get("counters"), dict) else {}
-    routed_rows = [row for row in tasks if isinstance(row.get("strategy_metrics"), dict) and _finite(row["strategy_metrics"].get("router_score")) is not None]
-    distillation_gaps = [value for row in routed_rows if (value := _finite((row.get("strategy_metrics") or {}).get("distillation_gap"))) is not None]
+    routed_rows = [row for row in tasks if _routed_exercised(row)]
+    distillations = []
+    for row in routed_rows:
+        evidence = (row.get("strategy_evidence") or {}).get("routed", {})
+        events = evidence.get("distillation_events")
+        if events is None:
+            legacy = evidence.get("last_validation") or evidence.get("latest") or row
+            metrics = legacy.get("strategy_metrics", {})
+            events = [metrics] if "distilled_score" in metrics else []
+        distillations.extend(events)
+    distillation_gaps = [value for event in distillations if (value := _finite(event.get("distillation_gap"))) is not None]
+    distilled = sum(bool(event.get("distillation_succeeded", event.get("distilled_score", -math.inf) >= summary.get("accept_threshold", 0.95))) for event in distillations)
+    validation_events = [event for row in tasks for event in _validation_events(row)]
+    compilation: Counter[str] = Counter()
+    for row in tasks:
+        compilation.update(((row.get("strategy_evidence") or {}).get("grammar") or {}).get("compilation", {}))
+    pending = int(summary.get("tasks_pending", bool(summary.get("pending_task"))))
+    completed = int(
+        summary.get("tasks_completed", sum(row.get("completion_status") != "pending" for row in tasks) - (pending if not any("completion_status" in row for row in tasks) else 0))
+    )
     return {
         "schema_version": REPORT_SCHEMA_VERSION,
         "source_schema_version": summary.get("schema_version"),
@@ -344,6 +399,9 @@ def build_run_report(run_dir: Path, library: Path | None = None) -> dict[str, An
             "status": summary.get("status", "unknown"),
             "seed": summary.get("seed"),
             "tasks_attempted": int(summary.get("tasks_attempted", len(tasks)) or 0),
+            "tasks_completed": completed,
+            "tasks_pending": pending,
+            "query_evaluated": len(held),
             "tasks_to_run": tasks_to_run,
             "unique_tasks_attempted": len(first_occurrences),
             "repeated_attempts": repeated_attempts,
@@ -363,6 +421,10 @@ def build_run_report(run_dir: Path, library: Path | None = None) -> dict[str, An
             "query_definition_statuses": dict(Counter(_row_quality(row, "query")["status"] for row in tasks)),
             "query_defined_count": sum(_row_quality(row, "query")["defined"] for row in tasks),
             "validation_statuses": dict(Counter(row.get("validation_status", "not_run") for row in tasks)),
+            "task_validation_event_statuses": dict(Counter(event.get("validation_status", "not_run") for event in validation_events)),
+            "tasks_with_validation": sum(bool(_validation_events(row)) for row in tasks),
+            "full_contract_acceptances": sum(row.get("outcome") in ACCEPTED_OUTCOMES and row.get("acceptance_scope", "full_contract") == "full_contract" for row in tasks),
+            "scoped_acceptances": sum(row.get("outcome") in ACCEPTED_OUTCOMES and row.get("acceptance_scope") == "observed_labels" for row in tasks),
             "held_out_query_count": len(held),
             "held_out_query_coverage": len(held) / len(tasks) if tasks else None,
             "held_out_accuracy_mean": _mean(held),
@@ -402,8 +464,10 @@ def build_run_report(run_dir: Path, library: Path | None = None) -> dict[str, An
             "deadline_count": sum(row.get("failure_stage") == "time_budget" for row in tasks),
             "cross_resolution_reuse_count": sum(float((row.get("task_metrics") or {}).get("cross_resolution_reuse", 0.0)) > 0 for row in tasks),
             "routed_attempt_count": len(routed_rows),
-            "routed_distilled_count": int(counters.get("routed_solved", 0) or 0),
-            "routed_undistillable_count": int(counters.get("routed_undistillable", 0) or 0),
+            "routed_distilled_count": distilled,
+            "routed_distillation_attempts": len(distillations),
+            "grammar_compilation": dict(compilation),
+            "routed_undistillable_count": len(distillations) - distilled,
             "routed_distillation_gap_mean": _mean(distillation_gaps),
         },
         "resources": {
@@ -430,6 +494,11 @@ def build_run_report(run_dir: Path, library: Path | None = None) -> dict[str, An
                 "validation_status": row.get("validation_status", "not_run"),
                 "validation_metrics": row.get("validation_metrics", {}),
                 "strategies": row.get("strategy_evidence", {}),
+                "validation_events": _validation_events(row),
+                **{
+                    key: row.get(key)
+                    for key in ("acceptance_scope", "observed_labels", "acceptance_reason", "termination_reason", "executable_status", "distillation_status", "completion_status")
+                },
             }
             for row in tasks
         ],
@@ -499,7 +568,8 @@ def _markdown(report: dict[str, Any]) -> str:
             "",
             f"Status `{run['status']}`; {run['tasks_attempted']}/{run['tasks_to_run']} attempts; {run['shared_rounds']} shared rounds; "
             f"{run['generations']} completed strategy generations; {run['preparation_steps']} preparation steps. "
-            f"Recorded task time: {_display(run['seconds'], 1)} seconds.",
+            f"Recorded task time: {_display(run['seconds'], 1)} seconds. "
+            f"Completed attempts: {run['tasks_completed']}; pending: {run['tasks_pending']}.",
             f"Held-out queries evaluated: {quality['held_out_query_count']}; defined contract quality: {quality['query_defined_count']}. "
             "Different quality families are reported separately.",
             "",
@@ -514,12 +584,14 @@ def _markdown(report: dict[str, Any]) -> str:
         [
             "",
             f"Definition status: {quality['query_definition_statuses']}.",
-            f"Validation: {quality['validation_statuses']}.",
+            f"Selected candidate validation: {quality['validation_statuses']}. Other candidates remain separately attributed in task evidence.",
+            f"Validation events across tasks: {quality['task_validation_event_statuses']}.",
+            f"Full-contract acceptances: {quality['full_contract_acceptances']}; observed-label scoped acceptances: {quality['scoped_acceptances']}.",
             "",
             "## Per-rung results",
             "",
-            "| Rung | Tasks | Metric | Defined quality | Best quality | Mean quality | Raw accuracy mean | Accepted | Failed | Seconds |",
-            "|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|",
+            "| Rung | Tasks | Metric | Defined quality | Best quality | Mean quality | Raw accuracy mean | Full / Scoped accepted | Support labels | Failed | Seconds |",
+            "|---:|---:|---|---:|---:|---:|---:|---:|---|---:|---:|",
         ]
     )
     for row in report["rungs"]:
@@ -531,7 +603,8 @@ def _markdown(report: dict[str, Any]) -> str:
             _display(row["quality_max"]),
             _display(row["quality_mean"]),
             _display(row["mean_held_out_accuracy"]),
-            row["accepted_outcomes"],
+            f"{row['full_contract_acceptances']} / {row['scoped_acceptances']}",
+            row["support_label_coverage"] or "N/A",
             row["failures"],
             _display(row["seconds"], 1),
         ]

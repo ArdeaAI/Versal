@@ -494,6 +494,10 @@
       "gradient_batched",
       "gradient_refine",
       "gradient_scheduled"
+    ],
+    "training_objective": [
+      "contract_balanced_v1",
+      "legacy"
     ]
   },
   "run_paths": [
@@ -591,6 +595,11 @@
       "access": "read-write",
       "condition": "standard NumPy arrays referenced by search snapshot JSON",
       "path": "<library_dir>/search/<task>.snapshot.<digest>.npz"
+    },
+    {
+      "access": "read-write",
+      "condition": "immutable shared numeric arrays of at least 1 MiB",
+      "path": "<library_dir>/search/arrays/<sha256>.npz"
     },
     {
       "access": "read-write",

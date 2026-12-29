@@ -9,19 +9,33 @@ coverage, 2 a non-discriminating baseline, and 3 undefined evidence.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import torch
 
 from versal.dataset.icarus import Axis, EncodedTask, FieldDescriptor, ValueType
 from versal.evolution.registry import Registry
+from versal.objectives import ACTIVE_POLICY, LearningPolicy, TrainingContext, context_for, policy_for
 
 SCORING_VERSION = 1
 VALIDATION_VERSION = 2
 COMPLEXITY_VERSION = 2
 POLICY_VERSIONS = {"scoring": SCORING_VERSION, "validation": VALIDATION_VERSION, "complexity": COMPLEXITY_VERSION}
 SPATIAL_AXES = {Axis.HEIGHT, Axis.WIDTH, Axis.DEPTH}
+
+
+def policy_versions(learning: LearningPolicy) -> dict[str, int]:
+    if learning == LearningPolicy():
+        return dict(POLICY_VERSIONS)
+    return {
+        "scoring": learning.scoring_version,
+        "validation": 3 if learning.scoring_version >= 2 else VALIDATION_VERSION,
+        "complexity": COMPLEXITY_VERSION,
+        "training": int(learning.objective != "legacy"),
+    }
+
+
 SCORERS: Registry = Registry("contract_score")
 KINDS = {"binary": 1, "multilabel": 2, "balanced": 3, "exact": 4, "continuous": 5}
 
@@ -46,10 +60,11 @@ class ScoredEncoding(EncodedTask):
     output_shape: tuple[int, ...] = ()
     support_shapes: tuple[tuple[int, ...], ...] = ()
     query_shapes: tuple[tuple[int, ...], ...] = ()
+    learning_policy: LearningPolicy = field(default_factory=ACTIVE_POLICY.get)
 
 
 def with_shapes(encoded: EncodedTask, input_shape: tuple[int, ...], output_shape: tuple[int, ...]) -> ScoredEncoding:
-    return ScoredEncoding(encoded.support_input, encoded.support_target, encoded.query_input, encoded.query_target, input_shape, output_shape)
+    return ScoredEncoding(encoded.support_input, encoded.support_target, encoded.query_input, encoded.query_target, input_shape, output_shape, learning_policy=policy_for(encoded))
 
 
 @dataclass
@@ -64,6 +79,9 @@ class ScoreContext:
     input_descriptor: FieldDescriptor
     input_shape: tuple[int, ...] = ()
     output_shape: tuple[int, ...] = ()
+    learning_policy: LearningPolicy = field(default_factory=LearningPolicy)
+    training: TrainingContext | None = None
+    observed_labels: tuple[int, ...] = ()
 
     @classmethod
     def fit(cls, encoded: Any) -> ScoreContext:
@@ -77,6 +95,8 @@ class ScoreContext:
         variance = torch.where(valid, (target - mean).square(), 0).sum(dim=0) / count.clamp_min(1)
         classes = int(descriptor.n_classes or 2)
         kind = policy(descriptor)
+        learning = policy_for(encoded)
+        observed_labels: tuple[int, ...] = ()
         constant = mean
         covered = bool(valid.any())
         if kind in {"binary", "multilabel"}:
@@ -89,6 +109,9 @@ class ScoreContext:
             constant = torch.full_like(mean, float(counts.argmax()))
             if kind == "balanced":
                 covered = bool((counts[:classes] > 0).all())
+                observed_labels = tuple(int(index) for index in (counts[:classes] > 0).nonzero().flatten())
+                if learning.scoped_acceptance:
+                    covered = bool(observed_labels)
         base = getattr(encoded, "base", encoded)
         context = cls(
             descriptor,
@@ -101,7 +124,12 @@ class ScoreContext:
             input_descriptor,
             getattr(base, "input_shape", ()),
             getattr(base, "output_shape", ()),
+            learning,
+            context_for(encoded) if learning.scoring_version >= 2 or learning.objective != "legacy" else None,
+            observed_labels,
         )
+        if kind == "continuous" and context.training is not None:
+            context.scale = context.training.position_scale(context.training.shape, target.shape[1])
         # Pick once from training support, using the same contract-selected measure.
         choices = [("constant", constant.expand_as(target))]
         for name in ("identity", "last_time"):
@@ -129,6 +157,8 @@ class ScoreContext:
         constant[region] = self.constant.reshape(self.output_shape)[region]
         scale[region] = self.scale.reshape(self.output_shape)[region]
         covered = self.covered and all(new <= old for old, new in zip(self.output_shape, output_shape))
+        if self.kind == "continuous" and self.training is not None:
+            scale = self.training.position_scale(output_shape, math.prod(output_shape)).reshape(output_shape)
         return replace(self, constant=constant.flatten(), scale=scale.flatten(), covered=covered, input_shape=input_shape, output_shape=output_shape)
 
     def _copy(self, inputs: torch.Tensor, name: str, shape: torch.Size) -> torch.Tensor | None:
@@ -165,6 +195,12 @@ class ScoreContext:
             "invalid_prediction": float(not bool(torch.isfinite(raw).all())),
             "invalid_target": float(bool((~torch.isfinite(target) & (torch.ones_like(target, dtype=torch.bool) if mask is None else ~mask.bool())).any())),
         }
+        if self.learning_policy.scoring_version >= 2:
+            stats.update(policy_version=2.0, scoped_policy=float(self.learning_policy.scoped_acceptance))
+            if self.kind == "balanced":
+                actual = set(int(label) for label in target[valid].unique())
+                stats["scope_missing_training"] = float(bool(actual - set(self.observed_labels)))
+                stats.update({f"scope_label_{label}": 1.0 for label in self.observed_labels})
         if self.kind == "continuous":
             prediction = raw.reshape_as(target)
             scale = self.scale.to(raw.device)
@@ -184,6 +220,11 @@ class ScoreContext:
                 baseline = self.constant.to(raw.device).expand_as(target)
             baseline_stats = _classification_stats(self.kind, baseline.to(raw.device).long(), target.long(), valid, self.classes)
             stats.update({f"baseline_{key}": value for key, value in baseline_stats.items()})
+        if self.training is not None and self.learning_policy.objective != "legacy":
+            shape = self.training.shape if self.input_descriptor.axes.count(Axis.TIME) and inputs.ndim == 3 else self.output_shape or self.training.shape
+            stats["objective_error"] = float(self.training.loss(raw, target, mask, shape=shape, denominator=1))
+            stats["objective_weight"] = self.training.weight_sum(target, mask, shape)
+            stats["objective_version"] = 1.0
         metrics = metrics_from_stats(stats, split)
         metrics[f"{split}_baseline_kind"] = float({"constant": 0, "identity": 1, "last_time": 2}[self.baseline])
         return metrics
@@ -226,7 +267,27 @@ def balanced(stats: dict[str, float]) -> tuple[float, int, dict[str, float]]:
     count = int(stats["classes"])
     coverage = sum(stats.get(f"actual_{i}", 0) > 0 for i in range(count)) / count
     value = sum(stats.get(f"tp_{i}", 0) / max(1, stats.get(f"actual_{i}", 0)) for i in range(count)) / count
-    return value, int(coverage < 1), {"class_coverage": coverage}
+    diagnostics = {"class_coverage": coverage}
+    if stats.get("policy_version", 1) >= 2:
+        labels = [i for i in range(count) if stats.get(f"scope_label_{i}", 0) > 0]
+        observed = len(labels)
+        sampled = sum(stats.get(f"tp_{i}", 0) / max(1, stats.get(f"actual_{i}", 0)) for i in labels) / max(1, observed)
+        scope_covered = bool(labels) and all(stats.get(f"actual_{i}", 0) > 0 for i in labels)
+        diagnostics.update(
+            full_quality=value,
+            full_quality_defined=float(coverage == 1),
+            observed_quality=sampled,
+            observed_quality_defined=float(scope_covered),
+            observed_classes=float(observed),
+            declared_classes=float(count),
+            evaluated_classes=float(sum(stats.get(f"actual_{i}", 0) > 0 for i in range(count))),
+            unseen_label_count=sum(stats.get(f"actual_{i}", 0) for i in range(count) if i not in labels),
+            **{f"observed_label_{i}": 1.0 for i in labels},
+        )
+        if stats.get("scoped_policy"):
+            diagnostics["acceptance_scoped"] = float(observed < count)
+            return sampled, int(not scope_covered), diagnostics
+    return value, int(coverage < 1), diagnostics
 
 
 @SCORERS.register("multilabel")
@@ -278,12 +339,15 @@ def metrics_from_stats(stats: dict[str, float], split: str) -> dict[str, float]:
             baseline_accuracy=stats["baseline_correct"] / max(1, stats["valid"]),
             gain_over_baseline=score - baseline_quality,
         )
+    if stats.get("objective_version"):
+        diagnostics["objective_loss"] = stats["objective_error"] / max(1e-12, stats["objective_weight"])
     return {
         f"{split}_quality": score,
         f"{split}_evaluation_valid": float(execution_valid),
         f"{split}_quality_status": float(status),
         f"{split}_quality_defined": float(status == 0),
-        "scoring_policy_version": float(SCORING_VERSION),
+        "scoring_policy_version": float(stats.get("policy_version", SCORING_VERSION)),
+        **({"training_objective_version": stats["objective_version"]} if "objective_version" in stats else {}),
         **{f"{split}_{key}": value for key, value in diagnostics.items()},
         **{f"{split}_score_stat_{key}": value for key, value in stats.items()},
     }
@@ -296,7 +360,7 @@ def pooled_metrics(metrics: list[dict[str, float]], *, split: str = "query") -> 
         for key, value in item.items():
             if key.startswith(prefix):
                 name = key[len(prefix) :]
-                if name in {"kind", "classes", "labels", "baseline_labels"}:
+                if name in {"kind", "classes", "labels", "baseline_labels", "policy_version", "scoped_policy", "objective_version"}:
                     if name in stats and stats[name] != value:
                         raise ValueError("cannot pool different scoring contracts")
                     stats[name] = value

@@ -202,6 +202,7 @@ class OrchestratedTrial(Proctor):
                 # Durable record EVERY task, regardless of admission: a run is now measurable and
                 # resumable even when nothing new is shelved (the empty-run-dir bug is gone).
                 self._record_task(entry, attempt, new_library_keys, len(self.library), module_pool_sizes, task_load_seconds=task_load_seconds)
+                self.task_records[-1]["completion_status"] = "pending" if self.pending_task is not None else "completed"
                 # The one-task materializer may retain this task for an immediate repeat.  The run
                 # loop must not retain a second reference while the next payload is being decoded.
                 task_value = None
@@ -840,6 +841,11 @@ class OrchestratedTrial(Proctor):
                 "candidate_id",
                 "reported_candidate_id",
                 "acceptance_reason",
+                "acceptance_scope",
+                "observed_labels",
+                "termination_reason",
+                "executable_status",
+                "distillation_status",
                 "acceptance_value",
                 "acceptance_threshold",
                 "selected_support_accuracy",
@@ -867,17 +873,18 @@ class OrchestratedTrial(Proctor):
             repeated_attempts += int(bool(record.get("is_repeat")) if "is_repeat" in record else identity in seen_tasks)
             seen_tasks.add(identity)
         unique_tasks_attempted = len(seen_tasks)
-        from versal.scoring import POLICY_VERSIONS
+        from versal.objectives import LearningPolicy
+        from versal.scoring import policy_versions
 
         shared_rounds = sum(
             sum(int(work.get("generations", 0)) for work in record["strategy_work"].values()) if record.get("strategy_work") else int(record.get("generations", 0))
             for record in self.task_records
         )
         summary = {
-            "schema_version": 2,
+            "schema_version": 3,
             "shared_generations": shared_rounds,
             "composition_generations": state.generation,
-            "policy_versions": dict(POLICY_VERSIONS),
+            "policy_versions": dict(orchestrator.policy_versions) if orchestrator is not None else policy_versions(LearningPolicy.from_table(self.config.get("orchestrator", {}))),
             "pending_task": self.pending_task,
             "run_budget": {
                 "max_seconds": self.config.get("max_run_seconds", 0),
@@ -895,7 +902,10 @@ class OrchestratedTrial(Proctor):
             "seed": int(self.config.get("seed", 0)),
             "library_dir": str(self.library.root),
             "rungs": self.rungs,
-            "tasks_attempted": task_cursor,
+            "tasks_attempted": len(self.task_records),
+            "tasks_completed": sum(row.get("completion_status") != "pending" for row in self.task_records),
+            "tasks_pending": int(self.pending_task is not None),
+            "query_evaluated": sum(row.get("query_status") == "evaluated" for row in self.task_records),
             "tasks_to_run": self.tasks_to_run,
             "library_size": len(self.library),
             "library_keys": self.library.keys(),

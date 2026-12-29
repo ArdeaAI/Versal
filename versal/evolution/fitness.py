@@ -42,7 +42,7 @@ def hidden_penalty(genome: Genome, metrics: dict[str, float]) -> float:
 
 @FITNESS.register("negative_query_loss")
 def negative_query_loss(genome: Genome, metrics: dict[str, float]) -> float:
-    return -float(metrics.get("query_loss", 0.0))
+    return -float(metrics.get("query_objective_loss", metrics.get("query_loss", 0.0)))
 
 
 @FITNESS.register("support_quality")
@@ -81,7 +81,7 @@ def support_gain_over_baseline(genome: Genome, metrics: dict[str, float]) -> flo
 
 @FITNESS.register("negative_support_loss")
 def negative_support_loss(genome: Genome, metrics: dict[str, float]) -> float:
-    return -float(metrics.get("support_loss", 0.0))
+    return -float(metrics.get("support_objective_loss", metrics.get("support_loss", 0.0)))
 
 
 # Bounded loss components: map an unbounded loss in [0, inf) to (0, 1] via 1/(1+loss) (1 at zero
@@ -93,12 +93,12 @@ def negative_support_loss(genome: Genome, metrics: dict[str, float]) -> float:
 
 @FITNESS.register("bounded_negative_support_loss")
 def bounded_negative_support_loss(genome: Genome, metrics: dict[str, float]) -> float:
-    return 1.0 / (1.0 + max(float(metrics.get("support_loss", 0.0)), 0.0))
+    return 1.0 / (1.0 + max(float(metrics.get("support_objective_loss", metrics.get("support_loss", 0.0))), 0.0))
 
 
 @FITNESS.register("bounded_negative_query_loss")
 def bounded_negative_query_loss(genome: Genome, metrics: dict[str, float]) -> float:
-    return 1.0 / (1.0 + max(float(metrics.get("query_loss", 0.0)), 0.0))
+    return 1.0 / (1.0 + max(float(metrics.get("query_objective_loss", metrics.get("query_loss", 0.0))), 0.0))
 
 
 # weight-robustness components (metrics produced by the weight_samples / hybrid evaluate ops)

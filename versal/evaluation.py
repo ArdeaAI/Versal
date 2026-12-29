@@ -118,7 +118,9 @@ def support_loss(module: torch.nn.Module, encoded: EncodedTask) -> torch.Tensor:
     x, _descriptor = encoded.support_input
     target, mask, descriptor = encoded.support_target
     raw = as_logits(module(x), descriptor, target_positions(target))
-    return loss_fn(raw, target, descriptor, mask)
+    from versal.objectives import objective_loss
+
+    return objective_loss(encoded, raw, target, mask)
 
 
 def support_loss_deep(module: torch.nn.Module, encoded: EncodedTask) -> torch.Tensor:
@@ -136,7 +138,9 @@ def support_loss_deep(module: torch.nn.Module, encoded: EncodedTask) -> torch.Te
     for step in range(steps):
         weight = float(step + 1)  # later passes carry more weight: the answer should keep improving
         raw = as_logits(trace[:, step], descriptor, positions)
-        total = total + weight * loss_fn(raw, target, descriptor, mask)
+        from versal.objectives import objective_loss
+
+        total = total + weight * objective_loss(encoded, raw, target, mask)
         weight_sum += weight
     return total / weight_sum
 

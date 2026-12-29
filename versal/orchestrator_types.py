@@ -47,6 +47,11 @@ class Attempt:
     candidate_id: str | None = None
     reported_candidate_id: str | None = None
     acceptance_reason: str | None = None
+    termination_reason: str | None = None
+    executable_status: str | None = None
+    distillation_status: str | None = None
+    acceptance_scope: str = "full_contract"
+    observed_labels: list[int] = field(default_factory=list)
     acceptance_value: float | None = None
     acceptance_threshold: float | None = None
     selected_support_accuracy: float | None = None
@@ -90,6 +95,8 @@ class Attempt:
             data["quality"] = self.quality
         if self.strategy_evidence:
             data["strategy_evidence"] = self.strategy_evidence
+        data["acceptance_scope"] = self.acceptance_scope
+        data["observed_labels"] = self.observed_labels
         if self.task_metrics:
             data["task_metrics"] = self.task_metrics
         if self.strategy_metrics:
@@ -110,7 +117,18 @@ class Attempt:
             )
         if self.representation is not None:
             data["representation"] = self.representation
-        for name in ("candidate_id", "reported_candidate_id", "acceptance_reason", "acceptance_value", "acceptance_threshold", "selected_support_accuracy", "phase"):
+        for name in (
+            "candidate_id",
+            "reported_candidate_id",
+            "acceptance_reason",
+            "termination_reason",
+            "executable_status",
+            "distillation_status",
+            "acceptance_value",
+            "acceptance_threshold",
+            "selected_support_accuracy",
+            "phase",
+        ):
             if (value := getattr(self, name)) is not None:
                 data[name] = value
         if self.strategy_work:
@@ -156,6 +174,11 @@ class Attempt:
             candidate_id=data.get("candidate_id"),
             reported_candidate_id=data.get("reported_candidate_id"),
             acceptance_reason=data.get("acceptance_reason"),
+            termination_reason=data.get("termination_reason"),
+            executable_status=data.get("executable_status"),
+            distillation_status=data.get("distillation_status"),
+            acceptance_scope=data.get("acceptance_scope", "full_contract"),
+            observed_labels=list(data.get("observed_labels", [])),
             acceptance_value=data.get("acceptance_value"),
             acceptance_threshold=data.get("acceptance_threshold"),
             selected_support_accuracy=data.get("selected_support_accuracy"),
@@ -176,6 +199,8 @@ class Solution:
     query_accuracy: float | None = None
     support_status: str = "legacy_missing"
     query_status: str = "legacy_missing"
+    acceptance_scope: str = "full_contract"
+    observed_labels: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

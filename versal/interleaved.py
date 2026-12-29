@@ -141,9 +141,7 @@ class InterleavedSearch:
         if orchestration:
             orchestration.pop("library_dir", None)
             orchestration.pop("tasks", None)
-        from versal.scoring import POLICY_VERSIONS
-
-        contract["policy_versions"] = POLICY_VERSIONS
+        contract["policy_versions"] = orchestrator.policy_versions
         contract["seed"] = self.seed
         self.config_identity = hashlib.sha256(json.dumps(contract, sort_keys=True, default=str).encode()).hexdigest()
         self.index: dict[str, dict[str, Any]] = {}
@@ -177,7 +175,7 @@ class InterleavedSearch:
             return TaskSearchState()
         from versal.compact_state import file_digest, read_archive
 
-        if record.get("storage_version") in {1, 2}:
+        if record.get("storage_version") in {1, 2, 3}:
             path = self.root / record["file"]
             if file_digest(path) != record["sha256"]:
                 raise ValueError("search population snapshot checksum mismatch")
@@ -217,7 +215,7 @@ class InterleavedSearch:
         visit(data)
         self.root.mkdir(parents=True, exist_ok=True)
         temporary = self.root / f"{identity[:16]}.snapshot.json"
-        write_archive(temporary, data)
+        self.persistence_metrics = write_archive(temporary, data)
         digest = file_digest(temporary)
         filename = f"{identity[:16]}-{digest}.json"
         destination = self.root / filename
@@ -226,7 +224,7 @@ class InterleavedSearch:
         else:
             temporary.replace(destination)
         self.index[identity] = {
-            "storage_version": 2,
+            "storage_version": 3,
             "file": filename,
             "sha256": digest,
             "incumbent": state.incumbent["key"] if state.incumbent else None,
@@ -329,6 +327,7 @@ class InterleavedSearch:
                 "accepted_metric": self.owner._accept_value(result.champion_metrics),
                 "weight_robustness": result.champion_metrics.get("weight_robustness", 0.0),
                 "validation_status": result.validation_status,
+                **self.owner._validation_provenance(result),
             },
         )
         result.candidate_id = key
@@ -421,6 +420,8 @@ class InterleavedSearch:
         )
         runtime.topology_tabu = tabu if owner.refine_deduplicate_topologies else None
         dormant: set[str] = set()
+        event_offsets = {name: {kind: len(evidence.get(kind, [])) for kind in ("validation_events", "distillation_events")} for name, evidence in state.evidence.items()}
+        compile_offsets = {name: dict(getattr(session, "compile_metrics", {})) for name, session in sessions.items()}
 
         def eligible(name: str) -> bool:
             before = time.perf_counter()
@@ -472,10 +473,14 @@ class InterleavedSearch:
                 work[selected]["preparation_steps"] += outcome.preparation_steps
                 work[selected]["preparation_seconds"] += elapsed
                 owner.display.stage_result(selected, "continue", "preparing candidates", seconds=elapsed, depth=depth)
-                continue
+                if not outcome.has_admissible_champion:
+                    continue
             outcome = owner._cross_validate_result(outcome, task)
             evidence = state.evidence.setdefault(selected, {})
+            if outcome.strategy_metrics.get("distillation_attempted"):
+                evidence.setdefault("distillation_events", []).append(dict(outcome.strategy_metrics))
             evidence["latest"] = {
+                "candidate_id": owner._candidate_identity(outcome) if outcome.validation_status != "not_run" else outcome.candidate_id,
                 "strategy_metrics": dict(outcome.strategy_metrics),
                 "champion_metrics": dict(outcome.champion_metrics),
                 "report_candidate_metrics": dict(outcome.report_candidate_metrics),
@@ -485,14 +490,23 @@ class InterleavedSearch:
             }
             if outcome.validation_status != "not_run":
                 evidence["last_validation"] = dict(evidence["latest"])
+                event = {
+                    "candidate_id": evidence["latest"]["candidate_id"],
+                    "validation_status": outcome.validation_status,
+                    "validation_metrics": dict(outcome.validation_metrics),
+                    "strategy_metrics": dict(outcome.strategy_metrics),
+                }
+                events = evidence.setdefault("validation_events", [])
+                if not events or events[-1] != event:
+                    events.append(event)
             owner._consider_parent_report_result(outcome, depth=depth)
             if outcome.has_report_candidate and (best_report is None or owner._report_candidate_value(outcome) > owner._report_candidate_value(best_report)):
                 best_report = outcome
             cost = outcome.generations_used
-            if cost <= 0:
+            if cost <= 0 and not outcome.preparation_steps:
                 dormant.add(selected)
                 continue
-            if cost != 1:
+            if cost not in {0, 1}:
                 raise ValueError(f"strategy session {selected} exceeded its one-generation quantum")
             used += cost
             remaining -= cost
@@ -503,8 +517,16 @@ class InterleavedSearch:
             improves_incumbent = accepted and self.improves(outcome, incumbent)
             # Only a bounded frontier is published. Exchanges never masquerade as independently
             # rediscovered grammar evidence: the entire task session keeps one lineage root.
-            if candidate_payload(outcome) is not None and (improves_incumbent or self.improves(outcome, previous)):
+            if (
+                outcome.has_admissible_champion
+                and (outcome.champion_genome is not None or outcome.champion_comp is not None)
+                and (improves_incumbent or self.improves(outcome, previous))
+            ):
                 key = self._publish(outcome, task, spec, identity)
+                evidence["latest"]["candidate_id"] = key
+                if outcome.validation_status != "not_run":
+                    evidence["last_validation"]["candidate_id"] = key
+                    evidence["validation_events"][-1]["candidate_id"] = key
                 old_key = state.frontier.get(selected, {}).get("key")
                 state.frontier[selected] = result_record(outcome, key)
                 for receiver in sessions.values():
@@ -550,6 +572,13 @@ class InterleavedSearch:
         result.phase = phase
         result.strategy_work = work
         result.strategy_evidence = copy.deepcopy(state.evidence)
+        for name, session in sessions.items():
+            evidence = result.strategy_evidence.setdefault(name, {})
+            for kind in ("validation_events", "distillation_events"):
+                evidence[kind] = evidence.get(kind, [])[event_offsets.get(name, {}).get(kind, 0) :]
+            compilation = getattr(session, "compile_metrics", None)
+            if isinstance(compilation, dict):
+                evidence["compilation"] = {key: value - compile_offsets[name].get(key, 0) for key, value in compilation.items()}
         result.strategy_status = {
             name: {
                 "status": "ran" if work[name]["generations"] else "preparing" if work[name]["preparation_steps"] else "skipped" if session.skip_reason else "not_reached",
@@ -569,6 +598,7 @@ class InterleavedSearch:
             for name, session in sessions.items()
         }
         result.strategy_metrics.update(tabu.metrics())
+        result.resource_metrics.update({f"search_storage_{name}": value for name, value in getattr(self, "persistence_metrics", {}).items()})
         for name, session in sessions.items():
             result.resource_metrics.update(getattr(session, "resource_metrics", {}))
             if session.skip_reason is not None:

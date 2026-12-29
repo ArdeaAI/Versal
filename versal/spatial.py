@@ -571,10 +571,13 @@ class SpatialNet(SubstrateModule):
         """
         Yield weighted microbatch losses; backward each before constructing the next graph.
         """
+        from versal.objectives import context_for, objective_loss, policy_for
+
+        context = context_for(encoded) if policy_for(encoded).objective != "legacy" else None
         if not self.training_groups:
             data, _ = encoded.support_input
             target, mask, descriptor = encoded.support_target
-            yield loss_fn(as_logits(self(data), descriptor, target.shape[-1]), target, descriptor, mask)
+            yield objective_loss(encoded, as_logits(self(data), descriptor, target.shape[-1]), target, mask)
             return
         device = next(self.parameters(), torch.empty(0)).device
         count = sum(int((~mask).sum()) for _, _, _, mask in self.training_groups)
@@ -588,7 +591,11 @@ class SpatialNet(SubstrateModule):
                 if valid == 0:
                     continue
                 raw = as_logits(self.forward_bound(data[start : start + size].to(device), contract), contract.output_descriptor, math.prod(contract.output_shape))
-                yield loss_fn(raw, target[start : start + size].to(device), contract.output_descriptor, batch_mask) * (valid / max(1, count))
+                labels = target[start : start + size].to(device)
+                if context is not None:
+                    yield context.loss(raw, labels, batch_mask, shape=contract.output_shape, denominator=context.total_weight)
+                else:
+                    yield loss_fn(raw, labels, contract.output_descriptor, batch_mask) * (valid / max(1, count))
 
     def training_loss(self, encoded: EncodedTask) -> torch.Tensor:
         return sum(self.training_loss_batches(encoded), torch.zeros((), device=next(self.parameters(), torch.empty(0)).device))
@@ -708,11 +715,14 @@ class SpatialTaskAdapter:
     def evaluate(self, module: SubstrateModule) -> dict[str, float]:
         if not isinstance(module, SpatialNet):
             raise ValueError("spatial evaluation requires a spatial executable")
-        metrics = evaluate_spatial(module, self.task, split="support")
-        if self.task.query:
-            metrics.update(evaluate_spatial(module, self.task, split="query"))
-        else:
-            metrics.update(query_loss=math.inf, query_accuracy=0.0)
+        from versal.objectives import policy_for, use_policy
+
+        with use_policy(policy_for(self.encoded)):
+            metrics = evaluate_spatial(module, self.task, split="support")
+            if self.task.query:
+                metrics.update(evaluate_spatial(module, self.task, split="query"))
+            else:
+                metrics.update(query_loss=math.inf, query_accuracy=0.0)
         complexity, hidden, edges = module.genome.expanded_counts()
         metrics.update(
             expanded_complexity=float(complexity),

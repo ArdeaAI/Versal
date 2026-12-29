@@ -33,6 +33,8 @@ class CrossValidationConfig:
     reserve_max_seconds: float = 60.0
     seed: int = 0
     policy_version: int = 2
+    scoped_acceptance: bool = False
+    baseline_margin: float = 0.005
 
     @classmethod
     def from_table(cls, table: dict[str, Any] | None, *, seed: int = 0) -> "CrossValidationConfig":
@@ -47,6 +49,8 @@ class CrossValidationConfig:
             reserve_max_seconds=max(0.0, float(values.get("reserve_max_seconds", 60.0))),
             seed=int(values.get("seed", seed)),
             policy_version=int(values.get("policy_version", 2)),
+            scoped_acceptance=bool(values.get("scoped_acceptance", False)),
+            baseline_margin=float(values.get("baseline_margin", 0.005)),
         )
         if not 0.0 <= config.pass_fraction < 1.0:
             raise ValueError("[orchestrator.cross_validation] pass_fraction must be in [0, 1)")
@@ -70,6 +74,10 @@ class CrossValidationResult:
     seconds: float = 0.0
     quality: float = 0.0
     quality_defined: bool = False
+    baseline_quality: float | None = None
+    acceptance_scope: str = "full_contract"
+    observed_labels: tuple[int, ...] = ()
+    policy_version: int = 2
 
     @property
     def admits(self) -> bool:
@@ -84,7 +92,10 @@ class CrossValidationResult:
             "cv_seconds": self.seconds,
             "cv_quality": self.quality,
             "cv_quality_defined": float(self.quality_defined),
-            "validation_policy_version": 2.0,
+            "validation_policy_version": float(self.policy_version),
+            **({"cv_baseline_quality": self.baseline_quality, "cv_gain_over_baseline": self.quality - self.baseline_quality} if self.baseline_quality is not None else {}),
+            "cv_acceptance_scoped": float(self.acceptance_scope == "observed_labels"),
+            **{f"cv_observed_label_{label}": 1.0 for label in self.observed_labels},
         }
 
 
@@ -162,12 +173,26 @@ class SupportCrossValidator:
         return [sorted(fold) for fold in folds if fold]
 
     def run(self, task: Task, evaluate_fold: FoldEvaluator, *, deadline: float | None) -> CrossValidationResult:
+        return replace(self._run(task, evaluate_fold, deadline=deadline), policy_version=self.config.policy_version)
+
+    def _run(self, task: Task, evaluate_fold: FoldEvaluator, *, deadline: float | None) -> CrossValidationResult:
         from versal.scoring import pooled_metrics
         from versal.utils.deadline import expired
 
         if not self.config.enabled:
             return CrossValidationResult("disabled")
-        if complete_boolean_support(task):
+        scoped = False
+        if self.config.scoped_acceptance and task.support:
+            field = task.support[0][1]
+            if field.value_type in {ValueType.CATEGORICAL, ValueType.ORDINAL} and not {Axis.HEIGHT, Axis.WIDTH, Axis.DEPTH}.intersection(field.axes):
+                labels = set()
+                for _, target in task.support:
+                    valid = torch.isfinite(target.data)
+                    if target.mask is not None:
+                        valid &= ~target.mask.bool()
+                    labels.update(int(value) for value in target.data[valid].unique())
+                scoped = len(labels) < int(field.n_classes or 2)
+        if complete_boolean_support(task) and not scoped:
             return CrossValidationResult("exhaustive")
         folds = self._fold_indices(task)
         if len(task.support) < 2 or len(folds) < self.config.min_folds:
@@ -197,8 +222,17 @@ class SupportCrossValidator:
             return CrossValidationResult("passed" if quality > self.config.pass_fraction else "failed", len(folds), completed, passed, time.perf_counter() - started, quality, True)
         quality = pooled.get("query_quality", 0.0)
         defined = bool(pooled.get("query_quality_defined", 0))
+        scoped = self.config.scoped_acceptance and bool(pooled.get("query_acceptance_scoped"))
+        baseline = pooled.get("query_baseline_quality")
+        if self.config.scoped_acceptance and pooled.get("query_score_stat_scope_missing_training", 0):
+            defined = False
         status = ("passed" if quality >= self.accept_threshold else "failed") if defined else "inconclusive"
-        return CrossValidationResult(status, len(folds), completed, passed, time.perf_counter() - started, quality, defined)
+        if scoped and status == "passed" and (baseline is None or quality - baseline <= self.config.baseline_margin):
+            status = "failed"
+        labels = tuple(sorted(int(key.removeprefix("query_observed_label_")) for key, value in pooled.items() if key.startswith("query_observed_label_") and value))
+        return CrossValidationResult(
+            status, len(folds), completed, passed, time.perf_counter() - started, quality, defined, baseline, "observed_labels" if scoped else "full_contract", labels
+        )
 
     def _fold_seed(self, task: Task, fold_index: int) -> int:
         from versal.provenance import training_fingerprints

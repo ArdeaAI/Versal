@@ -215,9 +215,13 @@ class RuntimeDisplay:
                 detail.append(f" · {evidence['name']} · {evidence['status'].replace('_', ' ')}", style=color)
                 if evidence.get("baseline") is not None:
                     detail.append(f" · baseline {evidence['baseline']:.4f} · gain {evidence['gain_over_baseline']:+.4f}", style=color)
+                if evidence.get("observed_classes") is not None:
+                    detail.append(f" · {int(evidence['observed_classes'])}/{int(evidence['declared_classes'])} support labels", style=color)
             else:
                 detail = Text(f"N/A · {evidence['status'].replace('_', ' ')}", style=color)
             grid.add_row(Text(label, style=f"bold {color}"), detail)
+        if getattr(attempt, "acceptance_scope", None) == "observed_labels":
+            grid.add_row("Acceptance scope", f"observed support labels {getattr(attempt, 'observed_labels', [])}")
         has_quality = bool(getattr(attempt, "quality", None)) or "support_quality" in task_metrics or "query_quality" in task_metrics
         support_style = "dim" if has_quality else "bold bright_cyan"
         query_style = "dim" if has_quality else "bold bright_magenta"

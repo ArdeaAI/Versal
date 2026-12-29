@@ -9,7 +9,7 @@ Query shapes are used only as labels during reporting, never to choose the progr
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import product
 from typing import TYPE_CHECKING
 
@@ -184,7 +184,7 @@ class StructuredGridEncoded:
 
     def without_query(self) -> "StructuredGridEncoded":
         return StructuredGridEncoded(
-            base=EncodedTask(self.base.support_input, self.base.support_target, None, None),
+            base=replace(self.base, query_input=None, query_target=None),
             support_input_shapes=self.support_input_shapes,
             support_output_shapes=self.support_output_shapes,
             query_input_shapes=(),
@@ -291,8 +291,10 @@ def encode_structured_grid(task: Task, encoder: Level0Encoder, *, include_query:
     if include_query and task.query:
         query_input, query_input_coverage = _encode_inputs(query_input_fields, input_canvas, input_descriptor)
         query_target = _encode_targets(query_output_fields, output_canvas, output_descriptor)
+    from versal.scoring import with_shapes
+
     return StructuredGridEncoded(
-        base=EncodedTask(support_input, support_target, query_input, query_target),
+        base=with_shapes(EncodedTask(support_input, support_target, query_input, query_target), input_canvas, output_canvas),
         support_input_shapes=support_inputs,
         support_output_shapes=support_outputs,
         query_input_shapes=query_inputs,

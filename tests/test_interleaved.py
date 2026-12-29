@@ -523,11 +523,13 @@ def test_incomplete_initial_population_resumes_without_counting_a_generation(tmp
     assert continuous.generations == 0
     second = continuous.advance(runtime)
     assert second.generations_used == 0
-    assert continuous.work is not None and continuous.work["cursor"] == 4
+    assert continuous.work is not None and continuous.work["cursor"] == 2
     saved = copy.deepcopy(continuous.state_dict())
-    assert continuous.advance(runtime).generations_used == 1
+    for index in range(6):
+        assert continuous.advance(runtime).generations_used == int(index == 5)
     restored = DirectSession(strategy, xor_task, spec, seed=7, saved=saved)
-    assert restored.advance(runtime).generations_used == 1
+    for index in range(6):
+        assert restored.advance(runtime).generations_used == int(index == 5)
     assert restored.state_dict() == continuous.state_dict()
 
 

@@ -36,7 +36,7 @@ from versal.library import (
     task_io,
 )
 from versal.orchestrator_types import Attempt, RefinementRank, Solution, StallDetector, attempts_from_dicts, attempts_to_dicts, refinement_improves
-from versal.quality_reporting import quality_evidence
+from versal.quality_reporting import acceptance_evidence, quality_evidence
 from versal.strategy import StrategyResult, StrategyRuntime, build_strategies
 from versal.substrate import decode_module, decode_recurrent
 from versal.temporal import temporal_adapter
@@ -107,6 +107,7 @@ def _sample_metrics_of(result: StrategyResult) -> dict[str, float]:
 
 
 _TASK_METRIC_SUFFIXES = (
+    "_loss",
     "_exact",
     "_task_exact",
     "_shape_accuracy",
@@ -128,7 +129,24 @@ def _task_metrics(metrics: dict[str, float]) -> dict[str, float]:
         if key.startswith(("support_", "query_"))
         and (
             key.endswith(_TASK_METRIC_SUFFIXES)
-            or any(term in key for term in ("quality", "precision", "recall", "coverage", "macro_f1", "normalized_mse", "baseline_kind", "score_stat_kind"))
+            or any(
+                term in key
+                for term in (
+                    "quality",
+                    "precision",
+                    "recall",
+                    "coverage",
+                    "macro_f1",
+                    "normalized_mse",
+                    "baseline_kind",
+                    "score_stat_kind",
+                    "observed_",
+                    "declared_",
+                    "acceptance_scoped",
+                    "evaluated_classes",
+                    "unseen_label_count",
+                )
+            )
         )
         and math.isfinite(float(value))
     }
@@ -159,13 +177,22 @@ class Orchestrator:
     ) -> None:
         self.run_deadline = getattr(getattr(proctor, "run_budget", None), "deadline", None)
         table = config.get("orchestrator", {})
+        from versal.objectives import LearningPolicy
+
+        self.learning_policy = LearningPolicy.from_table(table)
+        from versal.scoring import policy_versions
+
+        self.policy_versions = policy_versions(self.learning_policy)
         self.accept_metric = str(table.get("accept_metric", "query_accuracy"))
         self.search_metric = str(table.get("search_metric", self.accept_metric))
         self.report_metric = str(table.get("report_metric", self.accept_metric))
         self.blind_query = bool(table.get("blind_query", False))
         self.structured_grid = bool(table.get("direct", {}).get("structured_grid", False))
         self.accept_threshold = float(table.get("accept_threshold", 0.95))
-        self.cross_validation_config = CrossValidationConfig.from_table(table.get("cross_validation"), seed=int(config.get("seed", config.get("run", {}).get("seed", 0))))
+        validation_table = dict(table.get("cross_validation", {}))
+        if self.learning_policy.scoring_version >= 2:
+            validation_table.update(policy_version=3, scoped_acceptance=self.learning_policy.scoped_acceptance, baseline_margin=self.learning_policy.baseline_margin)
+        self.cross_validation_config = CrossValidationConfig.from_table(validation_table, seed=int(config.get("seed", config.get("run", {}).get("seed", 0))))
         self.cross_validator = SupportCrossValidator(self.cross_validation_config, accept_threshold=self.accept_threshold)
         self.floor = float(table.get("floor", 0.55))
         self.stall_generations = int(table.get("stall_generations", 15))
@@ -344,7 +371,9 @@ class Orchestrator:
         self.library.training_fingerprints = training_fingerprints(task.support)
         self.library.record_training(self.library.training_fingerprints)
         try:
-            with self.lifecycle.measure("orchestration"):
+            from versal.objectives import use_policy
+
+            with self.lifecycle.measure("orchestration"), use_policy(self.learning_policy):
                 return self._solve_timed(task, depth)
         finally:
             if depth == 0 and self.attempts and self.attempts[-1].depth == 0:
@@ -1007,6 +1036,8 @@ class Orchestrator:
                 task=task.meta.name,
                 depth=depth,
                 outcome="library_hit",
+                acceptance_scope=hit.acceptance_scope,
+                observed_labels=list(hit.observed_labels),
                 metric=hit.metric,
                 generations=0,
                 library_key=hit.key,
@@ -1048,6 +1079,8 @@ class Orchestrator:
                     depth=depth,
                     outcome="library_hit",
                     metric=hit.metric,
+                    acceptance_scope=hit.acceptance_scope,
+                    observed_labels=list(hit.observed_labels),
                     generations=0,
                     library_key=hit.key,
                     support_accuracy=hit.support_accuracy,
@@ -1302,9 +1335,7 @@ class Orchestrator:
         summary = self.library.summary(old_key)
         if summary is None:
             return
-        from versal.scoring import POLICY_VERSIONS
-
-        if self.accept_metric == "support_quality" and summary.get("policy_versions") != POLICY_VERSIONS:
+        if self.accept_metric == "support_quality" and summary.get("policy_versions") != self.policy_versions:
             return
         stored_metric = float(summary.get("accepted_metric", 0.0))
         stored_robustness = float(summary.get("weight_robustness", 0.0))
@@ -1464,15 +1495,18 @@ class Orchestrator:
             assessment = self._quick_assessment(entry, task, spec)
             if assessment is None or not self._accepts_item(assessment):
                 continue
+            scoped_reuse = entry.provenance.get("acceptance_scope") == "observed_labels" or bool(assessment.metrics.get("support_acceptance_scoped"))
+            if scoped_reuse and not self.cross_validation_config.enabled:
+                continue
             from versal.provenance import training_fingerprints
-            from versal.scoring import POLICY_VERSIONS
 
             evidence_current = (
-                entry.provenance.get("policy_versions") == POLICY_VERSIONS
+                entry.provenance.get("policy_versions") == self.policy_versions
                 and entry.provenance.get("validation_training_fingerprints") == training_fingerprints(task.support)
                 and entry.provenance.get("validation_status") in {"passed", "exhaustive"}
+                and entry.provenance.get("acceptance_scope", "full_contract") != "observed_labels"
             )
-            if self.cross_validation_config.enabled and not evidence_current:
+            if (self.cross_validation_config.enabled and not evidence_current) or scoped_reuse:
                 candidate = StrategyResult("lookup", self._metric(assessment), 0, champion_metrics=dict(assessment.metrics))
                 if entry.entry_type == MODULE:
                     candidate.champion_genome = genome_from_dict(entry.payload)
@@ -1501,6 +1535,7 @@ class Orchestrator:
             query_accuracy = _finite_accuracy(report_assessment.metrics, "query_accuracy", loss_key="query_loss") if report_assessment is not None else None
             return Solution(
                 key=entry.key,
+                **acceptance_evidence(assessment.metrics),
                 entry_type=entry.entry_type,
                 metric=metric,
                 report_metric=report_metric,
@@ -2063,14 +2098,16 @@ class Orchestrator:
         )
 
     def _validation_provenance(self, result: StrategyResult) -> dict[str, Any]:
+        from versal.quality_reporting import acceptance_evidence
+
         if result.validation_status == "not_run" and not result.validation_metrics:
-            return {}
-        from versal.scoring import POLICY_VERSIONS
+            return {**acceptance_evidence(result.champion_metrics), "policy_versions": self.policy_versions}
 
         return {
             "validation_status": result.validation_status,
             **result.validation_metrics,
-            "policy_versions": dict(POLICY_VERSIONS),
+            "policy_versions": dict(self.policy_versions),
+            **acceptance_evidence(result.champion_metrics),
             "validation_training_fingerprints": list(self.library.training_fingerprints or []),
         }
 
@@ -2200,6 +2237,11 @@ class Orchestrator:
         if self.accept_metric.endswith("_quality"):
             if not metrics.get(self.accept_metric + "_defined", 0) or not math.isfinite(metrics.get(self.accept_metric.removesuffix("quality") + "loss", 0)):
                 return False
+            if metrics.get("support_acceptance_scoped"):
+                if not self.learning_policy.scoped_acceptance or not metrics.get("support_baseline_quality_defined"):
+                    return False
+                if metrics.get("support_gain_over_baseline", -math.inf) <= self.learning_policy.baseline_margin:
+                    return False
         return self._accept_value(metrics) >= self.accept_threshold
 
     def _accepts_item(self, item: Any) -> bool:
@@ -2211,6 +2253,8 @@ class Orchestrator:
         # undistillable router wins all use metric-only StrategyResults to continue the ladder.
         if not result.has_admissible_champion or not self._accepts_metrics(result.champion_metrics):
             return False
+        if result.champion_metrics.get("support_acceptance_scoped"):
+            return result.validation_status == "passed"
         if not getattr(self, "cross_validation_config", CrossValidationConfig()).enabled:
             return True
         return result.validation_status in {"passed", "exhaustive", "not_applicable"}
@@ -2248,6 +2292,19 @@ class Orchestrator:
             query_status = "evaluation_unavailable"
         return support, query, support_status, query_status
 
+    def _candidate_identity(self, candidate: StrategyResult, *, reporting: bool = False) -> str | None:
+        if reporting and candidate.report_candidate_routed is not None and not self._accepts_result(candidate):
+            return getattr(candidate.report_candidate_routed, "identity", None)
+        if candidate.candidate_id is not None:
+            return candidate.candidate_id
+        if candidate.champion_genome is not None:
+            payload = genome_to_dict(candidate.champion_genome)
+        elif candidate.champion_comp is not None:
+            payload = comp_to_dict(candidate.champion_comp.comp)
+        else:
+            return getattr(candidate.champion_routed, "identity", None)
+        return f"payload:{hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:20]}"
+
     def _attempt_from_result(
         self,
         result: StrategyResult,
@@ -2264,19 +2321,6 @@ class Orchestrator:
         suppress_query: bool = False,
     ) -> Attempt:
         quality_result = report_result or result
-
-        def candidate_identity(candidate: StrategyResult, *, reporting: bool = False) -> str | None:
-            if reporting and candidate.report_candidate_routed is not None and not self._accepts_result(candidate):
-                return getattr(candidate.report_candidate_routed, "identity", None)
-            if candidate.candidate_id is not None:
-                return candidate.candidate_id
-            if candidate.champion_genome is not None:
-                payload = genome_to_dict(candidate.champion_genome)
-            elif candidate.champion_comp is not None:
-                payload = comp_to_dict(candidate.champion_comp.comp)
-            else:
-                return getattr(candidate.champion_routed, "identity", None)
-            return f"payload:{hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:20]}"
 
         support, query, support_status, observed_query_status = self._quality_of_result(quality_result)
         if suppress_query:
@@ -2302,6 +2346,7 @@ class Orchestrator:
                     size_metrics[f"champion_{name}"] = result.champion_metrics[name]
         return Attempt(
             task=task,
+            **acceptance_evidence(result.champion_metrics),
             depth=depth,
             outcome=outcome,
             metric=result.metric,
@@ -2333,8 +2378,23 @@ class Orchestrator:
             support_status=support_status,
             query_status=observed_query_status,
             representation=result.representation or result.strategy,
-            candidate_id=candidate_identity(result),
-            reported_candidate_id=candidate_identity(quality_result, reporting=True),
+            candidate_id=self._candidate_identity(result),
+            reported_candidate_id=self._candidate_identity(quality_result, reporting=True),
+            termination_reason=failure_stage or outcome,
+            executable_status="persistable"
+            if result.champion_genome is not None or result.champion_comp is not None
+            else "live_router"
+            if result.has_report_candidate
+            else "unavailable",
+            distillation_status=(
+                "passed_support_gate"
+                if result.strategy_metrics.get("distillation_succeeded")
+                else "failed_support_gate"
+                if result.strategy_metrics.get("distillation_attempted")
+                else "not_attempted"
+                if result.strategy == "routed"
+                else "not_applicable"
+            ),
             acceptance_reason=(
                 "accepted"
                 if self._accepts_result(result)
@@ -2342,10 +2402,12 @@ class Orchestrator:
                 if result.validation_status in {"failed", "inconclusive"}
                 else "distillation_failed"
                 if result.champion_metrics.get("routed_undistillable")
+                or (result.strategy_metrics.get("distillation_attempted") and not result.strategy_metrics.get("distillation_succeeded"))
                 or (
                     result.strategy == "routed"
                     and result.strategy_metrics.get("router_score", 0.0) >= self.accept_threshold
-                    and result.strategy_metrics.get("distilled_score", 0.0) < self.accept_threshold
+                    and "distilled_score" in result.strategy_metrics
+                    and result.strategy_metrics["distilled_score"] < self.accept_threshold
                 )
                 else "below_threshold"
                 if result.has_admissible_champion
@@ -2364,6 +2426,7 @@ class Orchestrator:
         support, query, support_status, query_status = self._quality_of_result(quality_result)
         return Solution(
             key=key,
+            **acceptance_evidence(result.champion_metrics),
             entry_type=self._entry_type_of(result),
             metric=result.metric,
             report_metric=self._result_report_value(quality_result),

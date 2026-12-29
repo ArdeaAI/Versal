@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Callable
 
 import torch
 
-from versal.dataset.icarus import EncodedTask, as_logits, loss_fn, target_positions
+from versal.dataset.icarus import EncodedTask, as_logits, target_positions
 from versal.evaluation import support_loss, support_loss_deep
 from versal.evolution.genome import Genome
 from versal.evolution.registry import Registry
@@ -525,7 +525,9 @@ def _gradient_batched_impl(
                     raw = as_logits(folded, descriptor, target_positions(target_device))
                     # The P multiplier turns the folded MEAN into the SUM of per-candidate losses:
                     # each candidate's gradient and Adam update match its sequential computation.
-                    loss = population * loss_fn(raw, target_repeated, descriptor, mask_repeated)
+                    from versal.objectives import objective_loss
+
+                    loss = population * objective_loss(encoded, raw, target_repeated, mask_repeated)
                     if expired(deadline) or not loss.requires_grad or not torch.isfinite(loss):
                         break
                     loss.backward()

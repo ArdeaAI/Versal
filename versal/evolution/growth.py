@@ -12,8 +12,9 @@ disposes."""
 
 import torch
 
-from versal.dataset.icarus import EncodedTask, as_logits, loss_fn, target_positions
+from versal.dataset.icarus import EncodedTask, as_logits, target_positions
 from versal.evolution.genome import Genome
+from versal.objectives import objective_loss
 from versal.substrate import GraphNet, SubstrateModule
 
 
@@ -45,7 +46,7 @@ def node_scores(module: SubstrateModule, encoded: EncodedTask) -> tuple[dict[int
     out = values.index_select(1, net.output_pos)
 
     raw = as_logits(out, descriptor, target_positions(target))
-    loss = loss_fn(raw, target, descriptor, mask)
+    loss = objective_loss(encoded, raw, target, mask)
     if not loss.requires_grad or not torch.isfinite(loss):
         return None
     loss.backward()

@@ -274,7 +274,9 @@ def encode_sites(task: Task, sites: list[FieldSite], contract: FieldContract, *,
         targets = targets.long()
     input_descriptor = FieldDescriptor((Axis.EXTRA,), ValueType.CONTINUOUS, None, None)
     target_descriptor = FieldDescriptor((Axis.EXTRA,), target_type, contract.output_n_classes, contract.output_value_range)
-    return EncodedTask((features, input_descriptor), (targets, masks, target_descriptor), None, None)
+    from versal.scoring import with_shapes
+
+    return with_shapes(EncodedTask((features, input_descriptor), (targets, masks, target_descriptor), None, None), (features.shape[1],), (targets.shape[1],))
 
 
 class FieldAdapter:
