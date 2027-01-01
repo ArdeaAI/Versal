@@ -3,8 +3,9 @@
 import math
 from dataclasses import dataclass
 
-from versal.dataset.icarus import Level0Encoder, Task, encode_task, model_output_features, support_loader
-from versal.evaluation import fit_query_target, input_width, output_features, without_query
+from versal.dataset.icarus import Axis, Level0Encoder, Task, model_output_features, support_loader
+from versal.evaluation import encode, input_width, output_features, without_query
+from versal.evaluation_evidence import fitness_order
 from versal.evolution.evolver import Assessed, Evolver, TaskAdapter
 from versal.evolution.genome import Genome, InnovationTracker, genome_to_dict
 from versal.evolution.loop import CompTaskSpec
@@ -36,6 +37,14 @@ class DirectStrategy:
         support_input, support_output = support_loader(task)
         n_inputs = math.prod(int(dim) for dim in support_input.data.shape[1:])
         positions = math.prod(int(dim) for dim in support_output.data.shape[1:])
+        time_steps = 1
+        if has_time_axis(support_input.descriptor):
+            from versal.temporal import step_features
+
+            n_inputs = step_features(support_input)
+            time_steps = int(support_input.data.shape[support_input.descriptor.axes.index(Axis.TIME) + 1])
+            if has_time_axis(support_output.descriptor):
+                positions //= time_steps
         n_outputs = model_output_features(support_output.descriptor, positions)
         if self.max_flat_outputs != "adaptive" and 0 < int(self.max_flat_outputs) < n_outputs:
             limit = int(self.max_flat_outputs)
@@ -74,6 +83,8 @@ class DirectStrategy:
         candidate_bytes = init.nodes * 32 + init.edges * 64 + decoded_cells * 5
         population = max(1, self.evolver.pop_size)
         trainers = population if self.evolver.execution_mode.startswith("population_") else max(1, self.evolver.assess_workers)
+        if runtime.search_lineage is not None:
+            trainers = min(trainers, self.evolver.assessment_batch_size)
         optimizer_bytes = decoded_cells * 12 * trainers
         examples = int(support_input.data.shape[0])
         footprint = StageFootprint(
@@ -82,9 +93,9 @@ class DirectStrategy:
             candidate_bytes=candidate_bytes,
             population_size=population,
             optimizer_bytes=optimizer_bytes,
-            activation_bytes=examples * init.nodes * 4 * trainers,
+            activation_bytes=examples * time_steps * init.nodes * 4 * trainers,
             transfer_bytes=(init.nodes * 32 + init.edges * 64) * trainers if self.evolver.assess_workers > 1 else 0,
-            work_operations=examples * max(1, init.edges),
+            work_operations=examples * time_steps * max(1, init.edges),
             detail=f"{init.nodes} initial nodes, {init.edges} initial edges, {decoded_cells} decoded GraphNet cells",
         )
         decision = runtime.loop.resource_policy.assess_stage(footprint)
@@ -108,7 +119,7 @@ class DirectStrategy:
 
             encoded = encode_structured_grid(task, encoder, include_query=include_query)
         if encoded is None:
-            encoded = fit_query_target(encode_task(task, encoder))
+            encoded = encode(task, encoder)
             if not include_query:
                 encoded = without_query(encoded)
         elif not include_query:
@@ -188,8 +199,14 @@ class DirectStrategy:
         def seeded_front(tracker: InnovationTracker) -> list[Genome]:
             # Refine-on-hit warm start: grafted entries take the front of the population and are
             # trained/assessed like every other member. Grid stamping keeps geometry mutators live.
-            grafted = [graft(entry, tracker) for entry in (seed_entries or [])]
+            grafted = []
+            for entry in seed_entries or []:
+                try:
+                    grafted.append(graft(entry, tracker))
+                except ValueError:
+                    continue
             grafted.extend(_restamp_genome(genome, tracker) for genome in (seed_genomes or []))
+            grafted = [genome for genome in grafted if len(genome.input_ids) == adapter.n_inputs and len(genome.output_ids) == adapter.n_outputs]
             if grid is not None:
                 from versal.evolution.init import stamp_input_coordinates
 
@@ -217,11 +234,11 @@ class DirectStrategy:
                     seed_metric = value if seed_metric is None else max(seed_metric, value)
 
         stop = runtime.stall_factory(budget)
-        best: Assessed = max(state.population, key=lambda item: item.fitness)
+        best: Assessed = max(state.population, key=fitness_order)
         generations = 0
         for generation in range(budget):
-            generation_best = max(state.population, key=lambda item: item.fitness)
-            if generation_best.fitness > best.fitness:
+            generation_best = max(state.population, key=fitness_order)
+            if fitness_order(generation_best) > fitness_order(best):
                 best = generation_best
             if seed_fingerprints:
                 refresh_seed_metric()
@@ -257,8 +274,8 @@ class DirectStrategy:
                     raise
                 verification_timed_out = True
         if verification_timed_out:
-            final_best = max(state.population, key=lambda item: item.fitness)
-            if final_best.fitness > best.fitness:
+            final_best = max(state.population, key=fitness_order)
+            if fitness_order(final_best) > fitness_order(best):
                 best = final_best
             return StrategyResult(
                 strategy=self.name,

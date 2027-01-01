@@ -14,8 +14,10 @@ regularity prior (weight patterns tend to be spatially coherent), never an archi
 
 import math
 import random
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import torch
 
@@ -28,6 +30,22 @@ InitEstimator = Callable[..., "InitEstimate"]
 
 INIT: Registry[InitOp] = Registry("init")
 INIT_ESTIMATOR: Registry[InitEstimator] = Registry("init_estimator")
+
+_INITIALIZATION_STOP: ContextVar[Callable[[], bool] | None] = ContextVar("initialization_stop", default=None)
+
+
+@contextmanager
+def initialization_boundary(should_stop: Callable[[], bool]) -> Iterator[None]:
+    token = _INITIALIZATION_STOP.set(should_stop)
+    try:
+        yield
+    finally:
+        _INITIALIZATION_STOP.reset(token)
+
+
+def _check_initialization(index: int = 0) -> None:
+    if index % 1024 == 0 and (stop := _INITIALIZATION_STOP.get()) is not None and stop():
+        raise TimeoutError("network initialization reached its stop boundary")
 
 
 @dataclass(frozen=True)
@@ -88,6 +106,7 @@ def minimal(
 
     input_ids: list[int] = []
     for _ in range(n_inputs):
+        _check_initialization(_)
         nodes[next_id] = NodeGene(next_id, NodeKind.INPUT, "identity")
         input_ids.append(next_id)
         next_id += 1
@@ -98,6 +117,7 @@ def minimal(
 
     output_ids: list[int] = []
     for _ in range(n_outputs):
+        _check_initialization(_)
         # Outputs are linear readouts (raw logits): loss_fn / decode apply the squashing.
         nodes[next_id] = NodeGene(next_id, NodeKind.OUTPUT, "identity")
         output_ids.append(next_id)
@@ -106,6 +126,7 @@ def minimal(
     connections: list[ConnectionGene] = []
     innovation = 0
     for source in [*input_ids, bias_id]:
+        _check_initialization(source)
         for target in output_ids:
             connections.append(ConnectionGene(source, target, rng.gauss(0.0, weight_scale), True, innovation))
             innovation += 1
@@ -140,11 +161,13 @@ def factored(
     nodes: dict[int, NodeGene] = {}
     input_ids = list(range(n_inputs))
     for node_id in input_ids:
+        _check_initialization(node_id)
         nodes[node_id] = NodeGene(node_id, NodeKind.INPUT, "identity")
     bias_id = n_inputs
     nodes[bias_id] = NodeGene(bias_id, NodeKind.BIAS, "identity")
     output_ids = list(range(n_inputs + 1, n_inputs + 1 + n_outputs))
     for node_id in output_ids:
+        _check_initialization(node_id)
         nodes[node_id] = NodeGene(node_id, NodeKind.OUTPUT, "identity")
     latent_ids = list(range(n_inputs + 1 + n_outputs, n_inputs + 1 + n_outputs + rank))
     for node_id, coordinate in zip(latent_ids, _index_continuum(rank)):
@@ -155,6 +178,7 @@ def factored(
     v_scale = weight_scale / math.sqrt(rank)
     connections: list[ConnectionGene] = []
     for source in [*input_ids, bias_id]:
+        _check_initialization(source)
         connections.extend(ConnectionGene(source, latent, rng.gauss(0.0, u_scale), True, source * total + latent) for latent in latent_ids)
     for latent in latent_ids:
         connections.extend(ConnectionGene(latent, target, rng.gauss(0.0, v_scale), True, latent * total + target) for target in output_ids)
@@ -187,11 +211,13 @@ def sparse(
     nodes: dict[int, NodeGene] = {}
     input_ids = list(range(n_inputs))
     for node_id in input_ids:
+        _check_initialization(node_id)
         nodes[node_id] = NodeGene(node_id, NodeKind.INPUT, "identity")
     bias_id = n_inputs
     nodes[bias_id] = NodeGene(bias_id, NodeKind.BIAS, "identity")
     output_ids = list(range(n_inputs + 1, n_inputs + 1 + n_outputs))
     for node_id in output_ids:
+        _check_initialization(node_id)
         nodes[node_id] = NodeGene(node_id, NodeKind.OUTPUT, "identity")
 
     total = n_inputs + 1 + n_outputs
@@ -263,11 +289,13 @@ def cppn_seed(
     nodes: dict[int, NodeGene] = {}
     input_ids = list(range(n_inputs))
     for node_id in input_ids:
+        _check_initialization(node_id)
         nodes[node_id] = NodeGene(node_id, NodeKind.INPUT, "identity")
     bias_id = n_inputs
     nodes[bias_id] = NodeGene(bias_id, NodeKind.BIAS, "identity")
     output_ids = list(range(n_inputs + 1, n_inputs + 1 + n_outputs))
     for node_id in output_ids:
+        _check_initialization(node_id)
         nodes[node_id] = NodeGene(node_id, NodeKind.OUTPUT, "identity")
     hidden_ids = list(range(n_inputs + 1 + n_outputs, n_inputs + 1 + n_outputs + hidden))
     hidden_coordinates = _index_continuum(hidden)
@@ -280,11 +308,14 @@ def cppn_seed(
     def emit(source_ids: list[int], source_coords: list[float], target_ids: list[int], target_coords: list[float]) -> None:
         source_tensor = torch.tensor([s for s in source_coords for _ in target_coords])
         target_tensor = torch.tensor(target_coords * len(source_coords))
+        _check_initialization()
         weights, expressions = generator(source_tensor, target_tensor)
+        _check_initialization()
         keep = max(1, round(len(source_tensor) * density))
         cutoff = expressions.abs().sort(descending=True).values[keep - 1]
         gate = expressions.abs() >= cutoff
         for flat_index in gate.nonzero(as_tuple=True)[0].tolist():
+            _check_initialization(flat_index)
             source_id = source_ids[flat_index // len(target_ids)]
             target_id = target_ids[flat_index % len(target_ids)]
             connections.append(ConnectionGene(source_id, target_id, float(weights[flat_index]) * weight_scale, True, source_id * total + target_id))
@@ -314,6 +345,7 @@ def stamp_input_coordinates(genome: Genome, input_shape: tuple[int, ...]) -> Gen
         raise ValueError(f"input shape {input_shape} has {total} cells but the genome has {len(input_ids)} inputs")
     child = genome.clone()
     for flat, node_id in enumerate(input_ids):
+        _check_initialization(flat)
         index: list[float] = []
         remainder = flat
         for dim in reversed(input_shape):

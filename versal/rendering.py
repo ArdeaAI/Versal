@@ -17,6 +17,7 @@ from versal.evolution.genome import Genome, NodeKind, genome_from_dict, macro_im
 from versal.library import COMPOSITION, MODULE, LibraryEntry, ModuleLibrary
 from versal.motifs import FORWARD_EDGE, MACRO_EDGE, RECURRENT_EDGE, MotifRecord, NodeLabel
 from versal.reference_depth import DEFAULT_MAX_INLINE_DEPTH
+from versal.rendering_solutions import SolutionPath
 
 # async rendering
 # Every RUNTIME render site (admission net portraits, speciation plots, the overmind portrait)
@@ -62,30 +63,29 @@ def flush_renders() -> None:
 
 THEME: dict[str, Any] = {
     "background": "#10131a",
-    "panel_even": "#171c26",
-    "panel_odd": "#1b2130",
-    "panel_opaque": "#2a3142",
-    "container_edge": "#3d4666",
+    "panel_even": "#151b23",
+    "panel_odd": "#1b1d2b",
+    "panel_opaque": "#202332",
+    "container_edge": "#34394e",
     "label": "#8b93b5",
     "title": "#c8cede",
-    "edge_forward": "#aab3c5",
-    "edge_positive": "#7dcfff",
-    "edge_negative": "#ff6f91",
+    "edge_forward": "#6fd08c",
+    "edge_positive": "#6fd08c",
+    "edge_negative": "#d9775b",
     "edge_mixed": "#7d86a3",
     "edge_recurrent": "#e0af68",
     "edge_macro": "#bb9af7",
-    "edge_glue": "#7dcfff",
-    "edge_callout": "#6fd08c",
-    "edge_pathway": "#ff9e64",  # observed expert-to-expert routing traffic in the overmind
+    "edge_glue": "#6fd08c",
+    "edge_callout": "#f29d49",
+    "edge_pathway": "#f2cc60",  # observed expert-to-expert routing traffic in the overmind
     "edge_entry": "#7aa2f7",  # overmind input feed (step-0 gate mass); echoes the input-node hue
     "edge_exit": "#f7768e",  # overmind output feed (final-step gate mass); echoes the output-node hue
     "node_input": "#7aa2f7",
     "node_bias": "#566190",
     "node_output": "#f7768e",
-    "node_module": "#6fd08c",
+    "node_module": "#bb9af7",
     "node_anchor": "#f2cc60",
-    "cmap": "viridis",
-    "cmap_range": (0.25, 1.0),  # truncate the dark low end so layer-0 hidden nodes pop on the dark bg
+    "hidden_colors": ("#6fd08c", "#69bfc1", "#bb9af7"),
 }
 
 # Compatibility export for callers/tests that named the former renderer-only constant. Runtime
@@ -100,14 +100,15 @@ _PAD = 0.9
 _CALLOUT_GAP = 1.4  # vertical clearance between the host network and the callout band
 _NETWORK_ANCHOR_INSET = 0.3
 _MAX_COLUMN_NODES = 64  # a layer taller than this wraps into a near-square block of sub-columns
-_MAX_STRAIGHT_EDGES = 60_000  # line-collection ceiling before a scene becomes a density portrait
-_MAX_CURVED_EDGES = 2_000  # FancyArrowPatch is one artist per curve; larger scenes use density
+_MAX_STRAIGHT_EDGES = 4_000  # cap overlap opacity before macro fans become solid curtains
+_MAX_CURVED_EDGES = 2_000  # larger scenes use tiled density instead of long curve collections
+_CLASSIC_FALLBACK_EDGE_LIMIT = 62_000
 _DENSITY_WIDTH = 4800
 _DENSITY_HEIGHT = 3200
 _DENSITY_EDGE_CHUNK = 250_000
 _EXPLICIT_EDGE_LIMIT = 512
-_HYBRID_MAX_RASTER_DIMENSION = 4800
-_HYBRID_MAX_RASTER_PIXELS = 4800 * 3200
+_HYBRID_MAX_RASTER_DIMENSION = 2048  # working tile, never a cap on the displayed resolution
+_HYBRID_MAX_RASTER_PIXELS = 2048 * 2048
 _RENDER_DPI = 300
 _MAX_RENDER_PIXELS = 36_000_000
 
@@ -122,7 +123,7 @@ class SpecNode:
     x: float
     y: float
     color: str
-    size: float = 1.0  # relative multiplier; draw_spec converts to point area from pixel density
+    size: float = 1.0  # modest relative emphasis within the painter's bounded marker sizes
     marker: str = "o"
     alpha: float = 1.0
     role: str = "node"
@@ -142,6 +143,7 @@ class SpecEdge:
     role: str = "forward"
     magnitude: float = 1.0
     signed_weight: float | None = None
+    path_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -153,12 +155,16 @@ class SpecContainer:
     label: str
     depth: int
     opaque: bool = False
+    accent: str | None = None
+    alpha: float = 1.0
 
 
 @dataclass(slots=True)
 class SpecText:
-    """Free-standing text in the shared frame (band labels, legend rows). Container labels stay on
-    the container; this exists for text that belongs to no box."""
+    """
+    Free-standing text in the shared frame (band labels, legend rows). Container labels stay on
+    the container; this exists for text that belongs to no box.
+    """
 
     x: float
     y: float
@@ -167,6 +173,7 @@ class SpecText:
     color: str = THEME["label"]
     ha: str = "left"
     va: str = "center"
+    alpha: float = 1.0
 
 
 @dataclass(slots=True)
@@ -178,6 +185,7 @@ class RenderSpec:
     width: float = 1.0
     height: float = 1.0
     flow_label: str | None = None
+    recipe_label: str | None = None
 
     @property
     def node_count(self) -> int:
@@ -250,14 +258,17 @@ class _Budget:
 
 @dataclass(slots=True)
 class _Built:
-    """A nested network in LOCAL coordinates (extent [0, width] x [0, height]). The parent translates
+    """
+    A nested network in LOCAL coordinates (extent [0, width] x [0, height]). The parent translates
     everything at placement. `output_nodes` retains the outer network's concrete outputs so parent
-    flow edges leave the computation rather than an arbitrary card point."""
+    flow edges leave the computation rather than an arbitrary card point.
+    """
 
     spec: RenderSpec
     label: str = ""
     opaque: bool = False
     output_nodes: list[SpecNode] = field(default_factory=list)
+    input_nodes: list[SpecNode] = field(default_factory=list)
 
     def translate(self, dx: float, dy: float) -> None:
         for node in self.spec.nodes:
@@ -368,6 +379,38 @@ def _place_child(spec: RenderSpec, child: _Built, center: tuple[float, float], d
     spec.containers.append(SpecContainer(cx - half_w - _PAD, cy - half_h - _PAD, cx + half_w + _PAD, cy + half_h + _PAD, label=child.label, depth=depth, opaque=child.opaque))
 
 
+def _callout_rows(boxes: list[tuple[float, float]], host_width: float, host_height: float) -> tuple[float, list[list[int]]]:
+    """
+    Pack all children in stable order, balancing aspect against unused shelf space.
+
+    The parent footprint is often tiny compared with its nested networks. Using its width as
+    the wrapping limit made repeated compositions become taller at every reference level.
+    """
+    minimum = max(host_width, max(width for width, _ in boxes))
+    area = sum(width * height for width, height in boxes) + host_width * host_height
+    ideal = math.sqrt(area * 1.5)
+    limits = {minimum, sum(width for width, _ in boxes) + _H_GAP * (len(boxes) - 1)}
+    limits.update(max(minimum, ideal * factor) for factor in (0.75, 1.0, 1.25, 1.5, 2.0))
+    choices = []
+    for limit in sorted(limits):
+        rows: list[list[int]] = [[]]
+        used = 0.0
+        for index, (width, _height) in enumerate(boxes):
+            advance = width + (_H_GAP if rows[-1] else 0.0)
+            if rows[-1] and used + advance > limit + 1e-9:
+                rows.append([])
+                used = 0.0
+                advance = width
+            rows[-1].append(index)
+            used += advance
+        width = max(host_width, max(sum(boxes[i][0] for i in row) + _H_GAP * (len(row) - 1) for row in rows))
+        height = host_height + _CALLOUT_GAP + sum(max(boxes[i][1] for i in row) for row in rows) + _V_GAP * (len(rows) - 1)
+        score = math.log(width / height / 1.5) ** 2 + 0.2 * (width * height / max(area, 1.0) - 1)
+        choices.append((score, width, rows))
+    _, width, rows = min(choices, key=lambda choice: (choice[0], choice[1]))
+    return width, rows
+
+
 def _attach_callouts(
     spec: RenderSpec,
     callouts: list[tuple[_Built, list[tuple[float, float]]]],
@@ -375,30 +418,21 @@ def _attach_callouts(
     host_height: float,
     depth: int,
 ) -> tuple[float, float, list[tuple[float, float]]]:
-    """Pack expanded child boxes across the TOP of the host frame. Each parent footprint connects
+    """
+    Pack expanded child boxes across the TOP of the host frame. Each parent footprint connects
     to a gold input anchor at the nested card's top-left. Returns the combined extent and each card's
-    center in callout order."""
+    center in callout order.
+    """
     if not callouts:
         return host_width, host_height, []
     boxes = [(child.spec.width + 2 * _PAD, child.spec.height + 2 * _PAD) for child, _ in callouts]
-    available = max(host_width, max(box_w for box_w, _ in boxes))
+    available, rows = _callout_rows(boxes, host_width, host_height)
 
-    # Center the host under a wider callout band so the green lines hang symmetrically.
+    # Center the host under the callout band so the nested strands hang symmetrically.
     host_shift = (available - host_width) / 2
     if host_shift > 0:
         _Built(spec=spec).translate(host_shift, 0.0)
         callouts = [(child, [(x + host_shift, y) for x, y in source_points]) for child, source_points in callouts]
-
-    rows: list[list[int]] = [[]]
-    cursor = 0.0
-    for index, (box_w, _box_h) in enumerate(boxes):
-        advance = box_w if not rows[-1] else box_w + _H_GAP
-        if rows[-1] and cursor + advance > available:
-            rows.append([index])
-            cursor = box_w
-        else:
-            rows[-1].append(index)
-            cursor += advance
 
     centers: list[tuple[float, float]] = [(0.0, 0.0)] * len(callouts)
     row_base = host_height + _CALLOUT_GAP
@@ -498,7 +532,7 @@ def _build_ref(
 
 
 def _edge_width(strength: float) -> float:
-    return 0.6 + 2.4 * min(abs(strength), 3.0) / 3.0
+    return 0.3 + 0.8 * min(abs(strength), 3.0) / 3.0
 
 
 def _layer_color(layer: int, max_layer: int) -> str:
@@ -506,11 +540,9 @@ def _layer_color(layer: int, max_layer: int) -> str:
 
     matplotlib.use("Agg")
     from matplotlib import colors as mcolors
-    from matplotlib import pyplot as plt
 
-    low, high = THEME["cmap_range"]
-    t = low + (high - low) * (layer / max(max_layer, 1))
-    return str(mcolors.to_hex(plt.get_cmap(THEME["cmap"])(t)))
+    palette = mcolors.LinearSegmentedColormap.from_list("versal", THEME["hidden_colors"])
+    return str(mcolors.to_hex(palette(layer / max(max_layer, 1))))
 
 
 def _build_genome(
@@ -562,20 +594,20 @@ def _build_genome(
 
     drawn_max_layer = max(layer.values(), default=1) or 1
     output_nodes: list[SpecNode] = []
+    input_nodes: list[SpecNode] = []
     for node in genome.nodes.values():
         x, y = positions[node.id]
         node_degree = degree.get(node.id, 0)
         isolated = node_degree == 0
         if node.id in stub_ids:
-            # A macro's footprint in the host: a green hexagon (distinct from viridis hidden
-            # circles), matching the callout line up to its expansion.
+            # A macro's footprint in the host: a purple hexagon distinct from hidden circles.
             color, marker, alpha, role = THEME["node_module"], "h", 1.0, "macro-footprint"
         elif node.kind is NodeKind.INPUT:
-            color, marker, alpha, role = THEME["node_input"], "s", 1.0, "input"
+            color, marker, alpha, role = THEME["node_input"], "o", 1.0, "input"
         elif node.kind is NodeKind.BIAS:
-            color, marker, alpha, role = THEME["node_bias"], "s", 0.7, "bias"
+            color, marker, alpha, role = THEME["node_bias"], "o", 0.7, "bias"
         elif node.kind is NodeKind.OUTPUT:
-            color, marker, alpha, role = THEME["node_output"], "s", 1.0, "output"
+            color, marker, alpha, role = THEME["node_output"], "o", 1.0, "output"
         else:
             color, marker, alpha, role = _layer_color(layer.get(node.id, 0), drawn_max_layer), ("D" if node.aggregation == "product" else "o"), 1.0, "hidden"
         size = 0.5 if isolated else min(1.0 + 0.15 * node_degree, 2.5)
@@ -583,6 +615,8 @@ def _build_genome(
         spec.nodes.append(drawn)
         if node.kind is NodeKind.OUTPUT:
             output_nodes.append(drawn)
+        elif node.kind is NodeKind.INPUT:
+            input_nodes.append(drawn)
 
     for conn in genome.enabled_connections():
         source, target = positions.get(conn.in_id), positions.get(conn.out_id)
@@ -614,7 +648,7 @@ def _build_genome(
                     target[1],
                     width=_edge_width(conn.weight),
                     color=THEME["edge_positive"] if conn.weight >= 0.0 else THEME["edge_negative"],
-                    alpha=0.42,
+                    alpha=0.42 if conn.weight >= 0.0 else 0.65,
                     role="forward-positive" if conn.weight >= 0.0 else "forward-negative",
                     magnitude=abs(conn.weight),
                     signed_weight=conn.weight,
@@ -640,7 +674,14 @@ def _build_genome(
         anchors = [positions[stub_id] for stub_id in macro.output_node_ids if stub_id in positions]
         callouts.append((child, anchors))
     spec.width, spec.height, _centers = _attach_callouts(spec, callouts, host_width, host_height, depth + 1)
-    return _Built(spec=spec, output_nodes=output_nodes)
+    from versal.spatial import SpatialGenome
+
+    if isinstance(genome, SpatialGenome):
+        assert genome.contract is not None
+        copies = sum(max(0, high - low) for placement in genome.placements.values() for low, high in [placement.active(genome.contract)])
+        definitions = len(genome.hidden_ids)
+        spec.recipe_label = f"spatial · {definitions} definition{'s' if definitions != 1 else ''} · {copies:,} placements · cost {genome.complexity():,}"
+    return _Built(spec=spec, output_nodes=output_nodes, input_nodes=input_nodes)
 
 
 def _build_comp(
@@ -674,27 +715,30 @@ def _build_comp(
     budget.remaining -= len(comp.nodes)
 
     output_nodes: list[SpecNode] = []
+    input_nodes: list[SpecNode] = []
     for node in comp.nodes.values():
         x, y = positions[node.id]
         if node.kind is CompNodeKind.MODULE:
             color = THEME["node_module"]
-            marker = "h"  # hexagon: the footprint shape, matching the green callout line
+            marker = "h"  # the module footprint remains distinct from ordinary round nodes
             size = 1.0 + math.log2(1 + max(node.in_width, node.out_width)) / 4
             role = "module-footprint"
         elif node.kind is CompNodeKind.INPUT:
             color = THEME["node_bias"] if node.ref == "__bias__" else THEME["node_input"]
-            marker = "s"
+            marker = "o"
             size = 1.0 + math.log2(1 + node.out_width) / 4
             role = "bias" if node.ref == "__bias__" else "input"
         else:
             color = THEME["node_output"]
-            marker = "s"
+            marker = "o"
             size = 1.0 + math.log2(1 + node.in_width) / 4
             role = "output"
         drawn = SpecNode(x, y, color, size=size, marker=marker, role=role)
         spec.nodes.append(drawn)
         if node.kind is CompNodeKind.OUTPUT:
             output_nodes.append(drawn)
+        elif node.kind is CompNodeKind.INPUT and node.ref != "__bias__":
+            input_nodes.append(drawn)
 
     # Glue is a width x width linear map, so each comp edge draws as ONE aggregate strand between
     # node centers, never a per-neuron fan-out.
@@ -712,7 +756,7 @@ def _build_comp(
                 target[1],
                 width=_edge_width(strength),
                 color=THEME["edge_positive"] if signed >= 0.0 else THEME["edge_negative"],
-                alpha=0.55,
+                alpha=0.55 if signed >= 0.0 else 0.65,
                 role="composition-glue-positive" if signed >= 0.0 else "composition-glue-negative",
                 magnitude=sum(abs(value) for value in edge.glue),
                 signed_weight=signed,
@@ -733,7 +777,7 @@ def _build_comp(
             )
             callouts.append((child, [positions[node.id]]))
     spec.width, spec.height, _centers = _attach_callouts(spec, callouts, host_width, host_height, depth + 1)
-    return _Built(spec=spec, output_nodes=output_nodes)
+    return _Built(spec=spec, output_nodes=output_nodes, input_nodes=input_nodes)
 
 
 # public builders
@@ -813,29 +857,65 @@ def build_entry_spec(
 # painting
 
 
-def _edge_segments(edge: SpecEdge) -> list[tuple[float, float, float, float]]:
-    """Turn an edge into deterministic line segments that Datashader can aggregate.
-
-    Curves are quadratic approximations of Matplotlib's arc cue. Dashed edges omit alternating
-    segments, so recurrent structure remains recognizable even after density aggregation.
+def _edge_curve(edge: SpecEdge) -> float:
     """
-    if edge.curve == 0.0:
-        return [(edge.x0, edge.y0, edge.x1, edge.y1)]
+    Use the same gentle bend at every drawing threshold.
+    """
+    if edge.curve or not edge.role.startswith(("forward", "composition-glue")):
+        return edge.curve
+    length = math.hypot(edge.x1 - edge.x0, edge.y1 - edge.y0)
+    bend = min(0.07, 0.8 * _PAD / max(length, 1e-6))
+    return -bend if (edge.signed_weight or 0.0) < 0 else bend
+
+
+def _edge_points(edge: SpecEdge, pixels_per_unit: float = 1.0) -> list[tuple[float, float]]:
+    """
+    Approximate the shared quadratic curve to subpixel accuracy in the final image.
+    """
+    curve = _edge_curve(edge)
+    if curve == 0.0:
+        return [(edge.x0, edge.y0), (edge.x1, edge.y1)]
     dx, dy = edge.x1 - edge.x0, edge.y1 - edge.y0
-    control_x = (edge.x0 + edge.x1) / 2 - dy * edge.curve
-    control_y = (edge.y0 + edge.y1) / 2 + dx * edge.curve
-    points: list[tuple[float, float]] = []
-    for index in range(13):
-        t = index / 12
-        inverse = 1.0 - t
-        points.append(
-            (
-                inverse * inverse * edge.x0 + 2 * inverse * t * control_x + t * t * edge.x1,
-                inverse * inverse * edge.y0 + 2 * inverse * t * control_y + t * t * edge.y1,
-            )
+    # Matplotlib arc3 uses this sign convention; the former density path mirrored its curves.
+    control_x = (edge.x0 + edge.x1) / 2 + dy * curve
+    control_y = (edge.y0 + edge.y1) / 2 - dx * curve
+    steps = max(4, math.ceil(math.sqrt(math.hypot(dx, dy) * pixels_per_unit * abs(curve) / 0.4)))
+    return [
+        (
+            (1 - t) ** 2 * edge.x0 + 2 * (1 - t) * t * control_x + t * t * edge.x1,
+            (1 - t) ** 2 * edge.y0 + 2 * (1 - t) * t * control_y + t * t * edge.y1,
         )
+        for index in range(steps + 1)
+        for t in [index / steps]
+    ]
+
+
+def _edge_segments(edge: SpecEdge, pixels_per_unit: float = 1.0, points_to_pixels: float = 1.0) -> list[tuple[float, float, float, float]]:
+    """
+    Segment curves and physical dash lengths identically for batched and density drawing.
+    """
+    points = _edge_points(edge, pixels_per_unit)
     segments = [(x0, y0, x1, y1) for (x0, y0), (x1, y1) in zip(points, points[1:])]
-    return segments[::2] if edge.style == "dashed" else segments
+    if edge.style != "dashed":
+        return segments
+    width = min(edge.width, 1.2) * points_to_pixels
+    pattern = (max(3.7 * width, 2.0), max(1.6 * width, 1.5))
+    phase, remaining = 0, pattern[0]
+    dashed = []
+    for x0, y0, x1, y1 in segments:
+        length = math.hypot(x1 - x0, y1 - y0) * pixels_per_unit
+        consumed = 0.0
+        while consumed < length:
+            step = min(remaining, length - consumed)
+            start, end = consumed / length, (consumed + step) / length
+            if phase == 0:
+                dashed.append((x0 + (x1 - x0) * start, y0 + (y1 - y0) * start, x0 + (x1 - x0) * end, y0 + (y1 - y0) * end))
+            consumed += step
+            remaining -= step
+            if remaining < 1e-9:
+                phase = 1 - phase
+                remaining = pattern[phase]
+    return dashed
 
 
 def _rasterized_spec_edges(
@@ -845,183 +925,132 @@ def _rasterized_spec_edges(
     pixel_height: int,
     x_range: tuple[float, float],
     y_range: tuple[float, float],
+    points_to_pixels: float = 1.0,
 ) -> tuple[Any, int]:
-    """Rasterize every scene edge by semantic color; no sampling or per-edge artists."""
-    import datashader as ds
-    import datashader.transfer_functions as tf
-    import numpy as np
-    import pandas as pd
+    """
+    Rasterize all edges at display resolution, using bounded antialiased working tiles.
+    """
+    from versal.rendering_raster import rasterized_edges
 
-    canvas = ds.Canvas(plot_width=max(pixel_width, 2), plot_height=max(pixel_height, 2), x_range=x_range, y_range=y_range)
-    layers: dict[tuple[str, int], Any] = {}
-    rows: dict[tuple[str, int], list[tuple[float, float, float, float, float]]] = {}
-    pending_segments = 0
-
-    def flush() -> None:
-        nonlocal pending_segments
-        for visual, color_rows in rows.items():
-            if not color_rows:
-                continue
-            frame = pd.DataFrame(color_rows, columns=["x0", "y0", "x1", "y1", "weight"])
-            layers[visual] = _accumulate_density_lines(canvas, frame, ds, np, layers.get(visual))
-        rows.clear()
-        pending_segments = 0
-
-    for edge in spec.edges:
-        alpha = max(0.0, min(float(edge.alpha), 1.0))
-        if alpha <= 0.0:
-            continue
-        magnitude = edge.magnitude if math.isfinite(edge.magnitude) else 0.0
-        # Zero-weight structural edges must remain visible, but never dominate weighted density.
-        weight = max(abs(magnitude), 0.05)
-        segments = _edge_segments(edge)
-        visual = (edge.color, round(alpha * 255))
-        rows.setdefault(visual, []).extend((*segment, weight) for segment in segments)
-        pending_segments += len(segments)
-        if pending_segments >= _DENSITY_EDGE_CHUNK:
-            flush()
-    flush()
-
-    shaded = [
-        tf.shade(
-            layer.where(layer > 0.0),
-            cmap=[color, color],
-            how="log",
-            min_alpha=max(1, round(alpha_byte * 0.16)),
-            alpha=alpha_byte,
-        )
-        for (color, alpha_byte), layer in layers.items()
-    ]
-    if not shaded:
-        return np.zeros((max(pixel_height, 2), max(pixel_width, 2), 4), dtype=np.uint8), 0
-    return np.asarray(tf.stack(*shaded, how="over").to_pil()), len(spec.edges)
+    return rasterized_edges(spec, pixel_width=pixel_width, pixel_height=pixel_height, x_range=x_range, y_range=y_range, points_to_pixels=points_to_pixels)
 
 
-def _rasterized_spec_nodes(
-    spec: RenderSpec,
-    *,
-    pixel_width: int,
-    pixel_height: int,
-    x_range: tuple[float, float],
-    y_range: tuple[float, float],
-) -> Any:
-    """Create a subtle Datashader node-density glow beneath the explicit semantic markers."""
-    import datashader as ds
-    import datashader.transfer_functions as tf
-    import numpy as np
-    import pandas as pd
-
-    if len(spec.nodes) <= 256:
-        return None
-    canvas = ds.Canvas(plot_width=max(pixel_width, 2), plot_height=max(pixel_height, 2), x_range=x_range, y_range=y_range)
-    shaded = []
-    by_color: dict[str, list[SpecNode]] = {}
-    for node in spec.nodes:
-        density_color = {
-            "input": THEME["node_input"],
-            "bias": THEME["node_bias"],
-            "output": THEME["node_output"],
-            "macro-footprint": THEME["node_module"],
-            "module-footprint": THEME["node_module"],
-            "network-input-anchor": THEME["node_anchor"],
-            "isolated": THEME["edge_mixed"],
-        }.get(node.role, "#2eb5a7")
-        by_color.setdefault(density_color, []).append(node)
-    for color, nodes in by_color.items():
-        frame = pd.DataFrame({"x": [node.x for node in nodes], "y": [node.y for node in nodes], "weight": [max(node.size, 0.05) for node in nodes]})
-        aggregate = canvas.points(frame, x="x", y="y", agg=ds.sum("weight"))
-        shaded.append(tf.shade(aggregate.where(aggregate > 0.0), cmap=[color, color], how="log", min_alpha=24, alpha=135))
-    return np.asarray(tf.stack(*shaded, how="over").to_pil())
+def _edge_drawing_scale(axis: Any) -> tuple[float, float]:
+    """
+    Return pixels per data unit and the stroke scale appropriate for this drawing area.
+    """
+    bounds = axis.get_window_extent()
+    pixels_per_unit = min(bounds.width / max(abs(axis.get_xlim()[1] - axis.get_xlim()[0]), 1e-6), bounds.height / max(abs(axis.get_ylim()[1] - axis.get_ylim()[0]), 1e-6))
+    points_per_unit = pixels_per_unit * 72 / axis.figure.dpi
+    return pixels_per_unit, min(1.0, max(0.2, points_per_unit / 10.0))
 
 
 def _draw_classic_edges(axis: Any, edges: list[SpecEdge], *, directional: bool, zorder: float = 2.2) -> None:
-    """Crisp semantic overlay for small scenes and a resilient fallback if rasterization fails."""
+    """
+    Draw fine strands with shared curvature, including scenes that need batched artists.
+    """
     from matplotlib import colors as mcolors
     from matplotlib.collections import LineCollection
     from matplotlib.patches import FancyArrowPatch
 
+    pixels_per_unit, stroke_scale = _edge_drawing_scale(axis)
     if directional:
         for edge in edges:
             axis.add_patch(
                 FancyArrowPatch(
                     (edge.x0, edge.y0),
                     (edge.x1, edge.y1),
-                    connectionstyle=f"arc3,rad={edge.curve}",
+                    connectionstyle=f"arc3,rad={_edge_curve(edge)}",
                     color=mcolors.to_rgba(edge.color, edge.alpha),
-                    linewidth=edge.width,
+                    linewidth=min(edge.width, 1.2) * stroke_scale,
                     linestyle=edge.style,
                     arrowstyle="-|>",
-                    mutation_scale=5.0,
-                    shrinkA=1.5,
-                    shrinkB=1.5,
+                    mutation_scale=3.0 * math.sqrt(stroke_scale),
+                    shrinkA=2.0 * stroke_scale,
+                    shrinkB=2.0 * stroke_scale,
+                    capstyle="round",
+                    joinstyle="round",
                     zorder=zorder,
                 )
             )
         return
 
-    # Medium scenes use collections directly; the same caps keep failure fallback bounded.
-    straight = [edge for edge in edges if edge.curve == 0.0][:_MAX_STRAIGHT_EDGES]
-    curved = [edge for edge in edges if edge.curve != 0.0][:_MAX_CURVED_EDGES]
-    for style in ("solid", "dashed"):
-        group = [edge for edge in straight if edge.style == style]
-        if group:
-            axis.add_collection(
-                LineCollection(
-                    [((edge.x0, edge.y0), (edge.x1, edge.y1)) for edge in group],
-                    colors=[mcolors.to_rgba(edge.color, edge.alpha) for edge in group],
-                    linewidths=[edge.width for edge in group],
-                    linestyle=style,
-                    zorder=zorder,
-                )
-            )
-    for edge in curved:
-        axis.add_patch(
-            FancyArrowPatch(
-                (edge.x0, edge.y0),
-                (edge.x1, edge.y1),
-                connectionstyle=f"arc3,rad={edge.curve}",
-                color=mcolors.to_rgba(edge.color, edge.alpha),
-                linewidth=edge.width,
-                linestyle=edge.style,
-                arrowstyle="-",
-                zorder=zorder,
-            )
-        )
+    # Collections retain the small-scene curves, without creating one artist per edge.
+    for start in range(0, len(edges), 2048):
+        paths, colors, widths = [], [], []
+        for edge in edges[start : start + 2048]:
+            if edge.style == "dashed":
+                pieces = [[(x0, y0), (x1, y1)] for x0, y0, x1, y1 in _edge_segments(edge, pixels_per_unit, axis.figure.dpi / 72 * stroke_scale)]
+            else:
+                pieces = [_edge_points(edge, pixels_per_unit)]
+            paths.extend(pieces)
+            colors.extend([mcolors.to_rgba(edge.color, edge.alpha)] * len(pieces))
+            widths.extend([min(edge.width, 1.2) * stroke_scale] * len(pieces))
+        axis.add_collection(LineCollection(paths, colors=colors, linewidths=widths, capstyle="round", joinstyle="round", antialiased=True, zorder=zorder))
 
 
-def _draw_potential_flow_legend(axis: Any, spec: RenderSpec) -> None:
+def _potential_flow_key(spec: RenderSpec) -> list[tuple[str, str]]:
+    """
+    Keep the portrait key limited to the connection roles present in this network.
+    """
     if not spec.flow_label or not spec.flow_label.startswith("potential influence flow"):
-        return
+        return []
     roles = {edge.role for edge in spec.edges}
     entries: list[tuple[str, str]] = []
     if "forward-positive" in roles or "composition-glue-positive" in roles:
-        entries.append((THEME["edge_positive"], "positive influence"))
+        entries.append((THEME["edge_positive"], "positive"))
     if "forward-negative" in roles or "composition-glue-negative" in roles:
-        entries.append((THEME["edge_negative"], "negative influence"))
+        entries.append((THEME["edge_negative"], "negative"))
     if "recurrent" in roles:
         entries.append((THEME["edge_recurrent"], "recurrent"))
     if "macro-implied" in roles:
-        entries.append((THEME["edge_macro"], "macro-implied"))
+        entries.append((THEME["edge_macro"], "macro"))
     if "nested-network" in roles:
-        entries.append((THEME["edge_callout"], "nested flow"))
-    if not entries:
-        return
-    step = min(0.19, 0.94 / len(entries))
-    for index, (color, label) in enumerate(entries):
-        x = 0.02 + index * step
-        axis.plot((x, x + 0.025), (0.034, 0.034), transform=axis.transAxes, color=color, linewidth=2.0, zorder=6)
-        axis.text(x + 0.031, 0.034, label, transform=axis.transAxes, color=THEME["label"], fontsize=5.5, ha="left", va="center", zorder=6)
+        entries.append((THEME["edge_callout"], "nested"))
+    return entries
+
+
+def _draw_potential_flow_legend(axis: Any, spec: RenderSpec) -> None:
+    """
+    Place a compact key below the drawing instead of over the network's bottom rail.
+    """
+    from matplotlib.lines import Line2D
+
+    entries = _potential_flow_key(spec)
+    if entries:
+        handles = [Line2D([], [], color=color, linewidth=0.9, label=label) for color, label in entries]
+        axis.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, -0.04), ncol=min(3, len(entries)), frameon=False, fontsize=6, labelcolor=THEME["label"])
+
+
+def _points_per_unit(axis: Any, spec: RenderSpec, x_padding: float) -> float:
+    """
+    Measure the actual drawing area, including subplot and equal-aspect constraints.
+    """
+    bounds = axis.get_window_extent()
+    pixels = min(bounds.width / max(spec.width + 2 * x_padding, 1e-6), bounds.height / max(spec.height + 2 * _PAD, 1e-6))
+    return pixels * 72 / axis.figure.dpi
 
 
 def draw_spec(axis: Any, spec: RenderSpec, *, title: str | None = None, x_padding: float = _PAD, show_footer: bool = True) -> None:
-    """Paint a semantic scene with Datashader density beneath a crisp Matplotlib overlay."""
+    """
+    Paint a dark network portrait with fine connections and bounded, softly rounded markers.
+    """
     import matplotlib
 
     matplotlib.use("Agg")
     from matplotlib import colors as mcolors
     from matplotlib.patches import FancyBboxPatch
 
+    from versal.utils.logging import Logger
+
     axis.set_facecolor(THEME["background"])
+    x_range = (-x_padding, spec.width + x_padding)
+    y_range = (-_PAD, spec.height + _PAD)
+    axis.set_xlim(*x_range)
+    axis.set_ylim(*y_range)
+    axis.set_aspect("equal")
+    axis.apply_aspect()
+    points_per_unit = _points_per_unit(axis, spec, x_padding)
     for box in sorted(spec.containers, key=lambda item: item.depth):
         fill = THEME["panel_opaque"] if box.opaque else (THEME["panel_even"] if box.depth % 2 == 0 else THEME["panel_odd"])
         axis.add_patch(
@@ -1031,43 +1060,46 @@ def draw_spec(axis: Any, spec: RenderSpec, *, title: str | None = None, x_paddin
                 box.y1 - box.y0,
                 boxstyle="round,pad=0,rounding_size=0.3",
                 facecolor=fill,
-                edgecolor=THEME["container_edge"],
-                linewidth=0.8,
+                edgecolor=box.accent or THEME["container_edge"],
+                linewidth=0.7 if box.accent else 0.45,
+                alpha=box.alpha,
                 zorder=1,
             )
         )
-        if box.opaque:
-            # An opaque box has no inner drawing; the label IS its content.
-            axis.text((box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2, box.label, fontsize=max(8 - box.depth, 5), color=THEME["label"], ha="center", va="center", zorder=4)
-        elif box.x1 - box.x0 >= 2.5 and box.depth < 3:
-            # Above the box, in the parent's padding gap, so it never collides with inner nodes.
-            axis.text(box.x0 + 0.15, box.y1 + 0.08, box.label, fontsize=max(8 - box.depth, 5), color=THEME["label"], ha="left", va="bottom", zorder=4)
+        if box.label and box.depth <= 1:
+            # Expert names and usage stay visible; repeated nested IDs and renderer diagnostics
+            # would drown out the network at overview scale. Keep full labels in the semantic spec.
+            label_size = min(7.0, max(2.5, points_per_unit * 0.42))
+            parts = box.label.splitlines()[0].split("  ")
+            annotations = [part for part in parts if part.endswith("%)") or part in {"stone", "retired", "route evicted"}]
+            annotation = " · ".join(annotations)
+            name = "  ".join(part for part in parts if part not in annotations)
+            available_points = max((box.x1 - box.x0 - 0.3) * points_per_unit, 1.0)
+            available = max(6, int(available_points / (label_size * 0.55)))
+            name = name if len(name) <= available else name[: available - 1] + "…"
+            annotation_size = min(label_size, available_points / max(len(annotation) * 0.6, 1.0))
+            offset = annotation_size * 1.3 / max(points_per_unit, 1e-6) if annotation else 0.0
+            axis.text(box.x0 + 0.15, box.y1 + 0.08 + offset, name, fontsize=label_size, color=THEME["label"], ha="left", va="bottom", zorder=4)
+            if annotation:
+                axis.text(box.x0 + 0.15, box.y1 + 0.08, annotation, fontsize=annotation_size, color=THEME["node_anchor"], fontweight="bold", ha="left", va="bottom", zorder=4)
 
     for text in spec.texts:
-        axis.text(text.x, text.y, text.text, fontsize=text.size, color=text.color, ha=text.ha, va=text.va, zorder=4)
+        size = min(text.size, max(2.0, points_per_unit * 0.55))
+        axis.text(text.x, text.y, text.text, fontsize=size, color=text.color, ha=text.ha, va=text.va, alpha=text.alpha, zorder=4)
 
-    figure = axis.figure
-    fig_w, fig_h = figure.get_size_inches()
-    x_range = (-x_padding, spec.width + x_padding)
-    y_range = (-_PAD, spec.height + _PAD)
-    raw_pixel_width = max(64, int(fig_w * figure.dpi))
-    raw_pixel_height = max(64, int(fig_h * figure.dpi))
-    max_raster_dimension = _HYBRID_MAX_RASTER_DIMENSION
-    max_raster_pixels = _HYBRID_MAX_RASTER_PIXELS
-    raster_scale = min(
-        1.0,
-        max_raster_dimension / raw_pixel_width,
-        max_raster_dimension / raw_pixel_height,
-        math.sqrt(max_raster_pixels / (raw_pixel_width * raw_pixel_height)),
-    )
-    pixel_width = max(64, int(raw_pixel_width * raster_scale))
-    pixel_height = max(64, int(raw_pixel_height * raster_scale))
+    # Raster pixels match the actual axes, including equal-aspect and heading/legend margins.
+    # Working-memory bounds belong to tiles, not to the displayed resolution.
+    bounds = axis.get_window_extent()
+    pixel_width = max(2, math.ceil(bounds.width))
+    pixel_height = max(2, math.ceil(bounds.height))
+    _, stroke_scale = _edge_drawing_scale(axis)
+    points_to_pixels = axis.figure.dpi / 72 * stroke_scale
     feed_edges = [edge for edge in spec.edges if edge.role in _FEED_EDGE_ROLES]
     routing_edges = [edge for edge in spec.edges if edge.role in _ROUTING_EDGE_ROLES]
     legend_edges = [edge for edge in spec.edges if edge.role == "legend"]
-    network_edges = [edge for edge in spec.edges if edge.role not in _FEED_EDGE_ROLES | _ROUTING_EDGE_ROLES and edge.role != "legend"]
+    solution_edges = [edge for edge in spec.edges if edge.role.startswith("solution-")]
+    network_edges = [edge for edge in spec.edges if edge.role not in _FEED_EDGE_ROLES | _ROUTING_EDGE_ROLES and edge.role != "legend" and not edge.role.startswith("solution-")]
     rendered_edges = 0
-    edge_note = ""
     straight_count = sum(edge.curve == 0.0 for edge in network_edges)
     curved_count = len(network_edges) - straight_count
     rasterize_feeds = len(feed_edges) > _EXPLICIT_EDGE_LIMIT
@@ -1082,6 +1114,7 @@ def draw_spec(axis: Any, spec: RenderSpec, *, title: str | None = None, x_paddin
                 pixel_height=pixel_height,
                 x_range=x_range,
                 y_range=y_range,
+                points_to_pixels=points_to_pixels,
             )
         edge_image = None
         rasterized_edges = 0
@@ -1093,11 +1126,11 @@ def draw_spec(axis: Any, spec: RenderSpec, *, title: str | None = None, x_paddin
                 pixel_height=pixel_height,
                 x_range=x_range,
                 y_range=y_range,
+                points_to_pixels=points_to_pixels,
             )
 
         if feed_image is not None:
-            interpolation = "nearest" if raster_scale == 1.0 else "bilinear"
-            axis.imshow(feed_image, extent=(*x_range, *y_range), origin="upper", interpolation=interpolation, aspect="auto", zorder=1.8)
+            axis.imshow(feed_image, extent=(*x_range, *y_range), origin="upper", interpolation="none", aspect="equal", zorder=1.8)
             rendered_edges += rasterized_feeds
         elif feed_edges:
             _draw_classic_edges(axis, feed_edges, directional=len(feed_edges) <= _EXPLICIT_EDGE_LIMIT, zorder=1.8)
@@ -1110,8 +1143,7 @@ def draw_spec(axis: Any, spec: RenderSpec, *, title: str | None = None, x_paddin
             _draw_classic_edges(axis, network_edges, directional=False, zorder=2.2)
             rendered_edges += len(network_edges)
         elif edge_image is not None:
-            interpolation = "nearest" if raster_scale == 1.0 else "bilinear"
-            axis.imshow(edge_image, extent=(*x_range, *y_range), origin="upper", interpolation=interpolation, aspect="auto", zorder=2)
+            axis.imshow(edge_image, extent=(*x_range, *y_range), origin="upper", interpolation="none", aspect="equal", zorder=2)
             rendered_edges += rasterized_edges
 
         if routing_edges:
@@ -1121,61 +1153,47 @@ def draw_spec(axis: Any, spec: RenderSpec, *, title: str | None = None, x_paddin
             _draw_classic_edges(axis, legend_edges, directional=True, zorder=3.2)
             rendered_edges += len(legend_edges)
 
-        edge_note = f"all {rendered_edges:,} scene edges included"
     except Exception as error:
-        from versal.utils.logging import Logger
-
         Logger.get_logger().warning("hybrid Datashader edge layer failed: %s: %s", type(error).__name__, error)
-        rendered_edges = min(len(spec.edges), _MAX_STRAIGHT_EDGES + _MAX_CURVED_EDGES)
-        _draw_classic_edges(axis, spec.edges, directional=len(spec.edges) <= _EXPLICIT_EDGE_LIMIT)
-        edge_note = f"classic fallback showing {rendered_edges:,} of {len(spec.edges):,} scene edges"
-        axis.text(0.005, 0.005, "Datashader unavailable; classic fallback", transform=axis.transAxes, fontsize=6, color=THEME["label"], ha="left", va="bottom", zorder=5)
+        fallback_edges = feed_edges + network_edges + routing_edges + legend_edges
+        rendered_edges = min(len(fallback_edges), _CLASSIC_FALLBACK_EDGE_LIMIT)
+        _draw_classic_edges(axis, fallback_edges[:rendered_edges], directional=len(fallback_edges) <= _EXPLICIT_EDGE_LIMIT)
 
-    try:
-        node_image = _rasterized_spec_nodes(spec, pixel_width=pixel_width, pixel_height=pixel_height, x_range=x_range, y_range=y_range)
-        if node_image is not None:
-            interpolation = "nearest" if raster_scale == 1.0 else "bilinear"
-            axis.imshow(node_image, extent=(*x_range, *y_range), origin="upper", interpolation=interpolation, aspect="auto", zorder=2.6)
-    except Exception as error:
-        from versal.utils.logging import Logger
+    if solution_edges:
+        from versal.rendering_solution_layout import draw_solution_edges
 
-        Logger.get_logger().warning("hybrid Datashader node layer failed: %s: %s", type(error).__name__, error)
+        draw_solution_edges(axis, solution_edges)
+        rendered_edges += len(solution_edges)
 
-    pixels_per_unit = min(fig_w * 72 / max(spec.width, 1e-6), fig_h * 72 / max(spec.height, 1e-6))
-    base_area = min(max((0.5 * pixels_per_unit) ** 2, 16.0), 700.0)
+    Logger.get_logger().debug("portrait includes %d of %d scene edges", rendered_edges, len(spec.edges))
+
+    # Scatter sizes are square points. Use the actual axes, not the full figure, and cap the
+    # final area after emphasis. At overview scale, allow fine dots rather than a large minimum.
+    # These antialiased markers also replace the redundant, formerly enlarged node raster.
+    diameter = min(max(0.14 * points_per_unit, 0.65), 6.0)
     for marker in sorted({node.marker for node in spec.nodes}):
         group_nodes = [node for node in spec.nodes if node.marker == marker]
         rgba_nodes = [mcolors.to_rgba(node.color, node.alpha) for node in group_nodes]
         axis.scatter(
             [node.x for node in group_nodes],
             [node.y for node in group_nodes],
-            s=[base_area * node.size for node in group_nodes],
+            s=[min(diameter**2 * node.size, 36.0) for node in group_nodes],
             c=rgba_nodes,
             marker=marker,
             linewidths=0.0,
+            antialiased=True,
             zorder=3,
         )
 
     if show_footer and spec.flow_label:
         _draw_potential_flow_legend(axis, spec)
-        axis.text(
-            0.5,
-            0.006,
-            f"{spec.flow_label} · hybrid Datashader · {edge_note}",
-            transform=axis.transAxes,
-            fontsize=6.5,
-            color=THEME["label"],
-            ha="center",
-            va="bottom",
-            zorder=5,
-        )
 
     axis.set_xlim(*x_range)
     axis.set_ylim(*y_range)
     axis.set_aspect("equal")
     axis.axis("off")
     if title is not None:
-        axis.set_title(title, fontsize=11, color=THEME["title"])
+        axis.set_title(title, fontsize=9, color=THEME["title"])
 
 
 def _render_figure_size(spec: RenderSpec, dpi: int) -> tuple[float, float]:
@@ -1198,14 +1216,29 @@ def _render_spec_png(out_path: Path, spec: RenderSpec, title: str, *, dpi: int =
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
 
     fig_w, fig_h = _render_figure_size(spec, dpi)
     temporary = _temporary_sibling(out_path)
     figure, axis = plt.subplots(figsize=(fig_w, fig_h), dpi=dpi)
     try:
         figure.patch.set_facecolor(THEME["background"])
-        draw_spec(axis, spec, title=title, x_padding=x_padding)
-        figure.tight_layout()
+        # Reserve physical space before measuring marker size. The heading/key belong to the
+        # canvas, so equal-aspect padding cannot collapse them onto the network or one another.
+        heading = textwrap.fill(title, width=max(24, int(fig_w * 72 / 4.8)))
+        if spec.recipe_label:
+            heading += "\n" + textwrap.fill(spec.recipe_label, width=max(24, int(fig_w * 72 / 4.8)))
+        key = _potential_flow_key(spec)
+        key_columns = min(len(key), 3 if fig_w < 6 else 5) or 1
+        key_rows = math.ceil(len(key) / key_columns)
+        top_inches = 0.24 + 0.16 * len(heading.splitlines())
+        bottom_inches = 0.22 + 0.16 * key_rows
+        figure.subplots_adjust(left=0.04, right=0.96, bottom=bottom_inches / fig_h, top=1 - top_inches / fig_h)
+        figure.suptitle(heading, y=1 - 0.12 / fig_h, fontsize=9, color=THEME["title"], va="top")
+        draw_spec(axis, spec, x_padding=x_padding, show_footer=False)
+        if key:
+            handles = [Line2D([], [], color=color, linewidth=0.9, label=label) for color, label in key]
+            figure.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.5, 0.08 / fig_h), ncol=key_columns, frameon=False, fontsize=6, labelcolor=THEME["label"])
         figure.savefig(temporary, dpi=dpi, facecolor=figure.get_facecolor())
         temporary.replace(out_path)
     finally:
@@ -1217,8 +1250,11 @@ def _render_spec_png(out_path: Path, spec: RenderSpec, title: str, *, dpi: int =
 # large individual module portraits
 
 
-def _accumulate_density_lines(canvas: Any, frame: Any, datashader: Any, numpy: Any, current: Any | None) -> Any:
-    aggregate = canvas.line(frame, x=["x0", "x1"], y=["y0", "y1"], axis=1, agg=datashader.sum("weight"))
+def _accumulate_density_lines(canvas: Any, frame: Any, datashader: Any, numpy: Any, current: Any | None, *, line_width: float = 1.0) -> Any:
+    """
+    Accumulate antialiased strokes; shared by native tiles and standalone density portraits.
+    """
+    aggregate = canvas.line(frame, x=["x0", "x1"], y=["y0", "y1"], axis=1, agg=datashader.sum("weight"), line_width=line_width)
     values = numpy.nan_to_num(numpy.asarray(aggregate.data), nan=0.0).astype("float32", copy=False)
     if current is None:
         return aggregate.copy(data=values)
@@ -1420,11 +1456,11 @@ def build_motif_spec(node_labels: tuple[NodeLabel, ...], edges: tuple[tuple[int,
         if stub or kind == "module":
             color, marker, role = THEME["node_module"], "h", "module-footprint"
         elif kind == "input":
-            color, marker, role = (THEME["node_bias"] if second == "bias" else THEME["node_input"]), "s", "bias" if second == "bias" else "input"
+            color, marker, role = (THEME["node_bias"] if second == "bias" else THEME["node_input"]), "o", "bias" if second == "bias" else "input"
         elif kind == "bias":
-            color, marker, role = THEME["node_bias"], "s", "bias"
+            color, marker, role = THEME["node_bias"], "o", "bias"
         elif kind == "output":
-            color, marker, role = THEME["node_output"], "s", "output"
+            color, marker, role = THEME["node_output"], "o", "output"
         else:
             color, marker, role = _ACTIVATION_TINTS.get(second, THEME["edge_forward"]), ("D" if aggregation == "product" else "o"), "hidden"
         spec.nodes.append(SpecNode(x, y, color, size=1.3, marker=marker, role=role))
@@ -1512,7 +1548,9 @@ def render_motif_atlas(out_path: Path, motifs: list[MotifRecord], *, columns: in
 
 @dataclass(slots=True)
 class OvermindVertex:
-    """Read-only routed-expert data used by the renderer."""
+    """
+    Read-only routed-expert data used by the renderer.
+    """
 
     key: str
     label: str
@@ -1523,11 +1561,28 @@ class OvermindVertex:
     mean_step: float | None = None
     embedding_rank: int = 0
     stepping_stone: bool = False
+    solution_only: bool = False
+
+
+def overmind_vertex_label(key: str, *, usage: float | None = None, stepping_stone: bool = False, retired: bool = False, route_evicted: bool = False) -> str:
+    """
+    Keep expert annotations identical in live and saved-metadata portraits.
+    """
+    label = key + (f"  ({usage:.0%})" if usage is not None else "")
+    if stepping_stone:
+        label += "  stone"
+    if retired:
+        label += "  retired"
+    elif route_evicted:
+        label += "  route evicted"
+    return label
 
 
 @dataclass(slots=True)
 class OvermindView:
-    """Plain routed-model data required for an overmind render."""
+    """
+    Plain routed-model and saved-solution data required for an overmind render.
+    """
 
     vertices: list[OvermindVertex]
     input_signatures: list[str]
@@ -1537,6 +1592,7 @@ class OvermindView:
     max_steps: int
     pathways: list[tuple[int, int, float]] = field(default_factory=list)
     traffic_observed: bool = True
+    solution_paths: tuple[SolutionPath, ...] = ()
 
 
 def prune_overmind_view(view: OvermindView) -> OvermindView:
@@ -1583,23 +1639,29 @@ def render_overmind(
     node_budget: int = DEFAULT_NODE_BUDGET,
     max_inline_depth: int = DEFAULT_MAX_INLINE_DEPTH,
 ) -> Path:
-    """Render full and current-only portraits of the routed model.
+    """
+    Render full and current-only portraits of the routed model, plus focused solution paths.
 
     Writing ``overmind.png`` also writes ``overmind_pruned.png``.  The full portrait retains
     retired experts as opaque historical cards; the pruned portrait removes them and compacts the
     survivors into the same eight-column grid.
     """
+    from versal.rendering_solutions import render_focused_paths, with_solution_cards
+
     resolve = library_resolver(library) if library is not None else None
-    spec = build_overmind_spec(view, resolve=resolve, node_budget=node_budget, max_inline_depth=max_inline_depth)
-    live = sum(1 for vertex in view.vertices if not vertex.retired)
-    total = len(view.vertices)
-    title = f"overmind history: {live} current / {total} total, d_model={view.d_model}, top_k={view.top_k}, steps={view.max_steps}"
+    view = with_solution_cards(view)
+    spec = build_overmind_spec(view, resolve=resolve, node_budget=node_budget, legend_mode="adaptive", max_inline_depth=max_inline_depth)
+    live = sum(1 for vertex in view.vertices if not vertex.retired and not vertex.solution_only)
+    total = sum(not vertex.solution_only for vertex in view.vertices)
+    title = f"overmind · {live} current / {total} total"
     rendered = _render_spec_png(out_path, spec, title, dpi=_OVERMIND_DPI, x_padding=_OVERMIND_X_PADDING)
 
     if not out_path.stem.endswith("_pruned"):
         pruned_path = out_path.with_name(f"{out_path.stem}_pruned{out_path.suffix}")
         pruned = prune_overmind_view(view)
         pruned_spec = build_overmind_spec(pruned, resolve=resolve, node_budget=node_budget, legend_mode="adaptive", max_inline_depth=max_inline_depth)
-        pruned_title = f"overmind current: {len(pruned.vertices)} experts, d_model={view.d_model}, top_k={view.top_k}, steps={view.max_steps}"
+        pruned_title = f"overmind · {sum(not vertex.solution_only for vertex in pruned.vertices)} current experts"
         _render_spec_png(pruned_path, pruned_spec, pruned_title, dpi=_OVERMIND_DPI, x_padding=_OVERMIND_X_PADDING)
+    if view.solution_paths:
+        render_focused_paths(out_path.parent / "paths", view, resolve=resolve, max_inline_depth=max_inline_depth)
     return rendered

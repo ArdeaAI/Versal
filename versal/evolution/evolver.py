@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 
 from versal.dataset.icarus import Level0Encoder
 from versal.evaluation import evaluate
+from versal.evaluation_evidence import evaluation_valid, fitness_order
 from versal.evolution.evaluate import standard as standard_evaluate
 from versal.evolution.fitness import FitnessAggregator, stamp_complexity_metrics
 from versal.evolution.genome import Genome, InnovationTracker, make_acyclic
@@ -31,7 +32,7 @@ from versal.evolution.novelty import NoveltyConfig, archive_insert, compute_desc
 from versal.evolution.selection import pareto_ranks_and_crowding, pareto_sort_key
 from versal.evolution.speciation import SpeciesPlan
 from versal.reference_depth import DEFAULT_MAX_INLINE_DEPTH
-from versal.substrate import GraphNet, SubstrateModule, decode_module
+from versal.substrate import SubstrateModule, decode_module
 from versal.utils.memory import release_unused_host_memory
 
 _TaskPayload = TypeVar("_TaskPayload")
@@ -67,12 +68,21 @@ class TaskAdapter:
     # per-axis lengths, so grid-aware evaluate ops (augmented_vote) read the shape from here.
     grid_shape: tuple[int, ...] | None = None
     max_inline_depth: int = DEFAULT_MAX_INLINE_DEPTH
+    validation_library: Any = None
 
-    def decode(self, genome: Genome) -> GraphNet:
+    def decode(self, genome: Genome) -> SubstrateModule:
         # A genome that evolved refine_steps > 1 decodes to the iterative-refinement substrate (the
         # same static input re-applied with state carried across passes); steps == 1 keeps the exact
         # feedforward path, so the flat search is unchanged until refinement is actually evolved.
-        return decode_module(genome, self.n_inputs, self.n_outputs, max_inline_depth=self.max_inline_depth)
+        from versal.library import macro_resolver
+
+        return decode_module(
+            genome,
+            self.n_inputs,
+            self.n_outputs,
+            max_inline_depth=self.max_inline_depth,
+            macro_resolver=macro_resolver(self.validation_library) if self.validation_library is not None else None,
+        )
 
     def evaluate(self, module: SubstrateModule) -> dict[str, float]:
         from versal.structured import StructuredGridEncoded, evaluate_structured_grid
@@ -183,6 +193,9 @@ class Evolver:
     init_params: dict[str, Any] = field(default_factory=dict)
     deadline_exceeded: Callable[[], bool] | None = None
     deadline: float | None = None
+    assessment_batch_size: int = 4
+    work_evaluations: int = 0
+    work_optimizer_steps: int = 0
 
     def _context(self, state: EvolverState) -> MutationContext:
         return MutationContext(
@@ -201,12 +214,19 @@ class Evolver:
             return Assessed(genome, _floored_metrics(), _FLOOR_FITNESS, None)
         genome, module = self.train_op(genome, module, adapter.encoded, rng=state.rng, deadline=self.deadline)
         if self.deadline_exceeded is not None and self.deadline_exceeded():
-            return Assessed(genome, _floored_metrics() | {"deadline_stage_candidate_training": 1.0}, _FLOOR_FITNESS, None)
+            return Assessed(
+                genome,
+                _floored_metrics() | {"deadline_stage_candidate_training": 1.0, "training_optimizer_steps": float(getattr(module, "optimizer_steps", 0))},
+                _FLOOR_FITNESS,
+                None,
+            )
         metrics = self.evaluate_op(genome, module, adapter)
+        metrics["training_optimizer_steps"] = float(getattr(module, "optimizer_steps", 0))
         return Assessed(genome, metrics, self._score(genome, metrics), module)
 
     def evaluate_only(self, genome: Genome, adapter: Adapter) -> Assessed:
         """Score a genome WITHOUT training. Used to refresh fitness against a new task on a switch."""
+        self.work_evaluations += 1
         try:
             module = self._decode(genome, adapter)
         except (ValueError, KeyError):
@@ -219,9 +239,20 @@ class Evolver:
         return self.fitness(genome, metrics)
 
     def assess_many(self, genomes: list[Genome], adapter: Adapter, state: EvolverState) -> list[Assessed]:
-        """Assess a batch of genomes, training them all in one tensor program when a population
+        """
+        Assess candidates and count actual candidate evaluations and gradient updates.
+        """
+        assessed = self._assess_many(genomes, adapter, state)
+        self.work_evaluations += len(assessed)
+        self.work_optimizer_steps += sum(int(item.metrics.get("training_optimizer_steps", 0)) for item in assessed)
+        return assessed
+
+    def _assess_many(self, genomes: list[Genome], adapter: Adapter, state: EvolverState) -> list[Assessed]:
+        """
+        Assess a batch of genomes, training them all in one tensor program when a population
         trainer is configured. Order-preserving, and rng-equivalent to the sequential path because
-        train ops never draw from the shared rng (the contract documented in train.py)."""
+        train ops never draw from the shared rng (the contract documented in train.py).
+        """
         if self.train_population_op is None:
             if self.halving_stages and len(genomes) > 1:
                 return self._assess_staged(genomes, adapter, state)
@@ -254,6 +285,7 @@ class Evolver:
                 continue
             genome, trained_module = next(trained)
             metrics = self.evaluate_op(genome, trained_module, adapter)
+            metrics["training_optimizer_steps"] = float(getattr(trained_module, "optimizer_steps", 0))
             assessed.append(Assessed(genome, metrics, self._score(genome, metrics), trained_module))
         return assessed
 
@@ -308,18 +340,20 @@ class Evolver:
             evaluator = partial(_evaluate_in_worker, adapter=pooled_adapter, evaluate_op=self.evaluate_op, fitness=self.fitness)
             chunksize = max(1, len(batch_indices) // (self.assess_workers * 4))
             eval_async = pool.map_async(evaluator, [genome for genome, _module in trained_pairs], chunksize=chunksize)
-            for index, (evaluated, pair) in zip(batch_indices, zip(eval_async.get(), trained_pairs)):
+            for index, (evaluated, pair) in zip(batch_indices, zip(wait_pool_result(eval_async), trained_pairs)):
                 genome, metrics, fitness = evaluated
+                metrics["training_optimizer_steps"] = float(getattr(pair[1], "optimizer_steps", 0))
                 results[index] = Assessed(genome, metrics, fitness, pair[1])
         elif batch_indices:
             # Without writeback the tuned weights exist ONLY on the trained modules, so a pooled
             # re-decode would score untrained weights; evaluate inline exactly like the batched path.
             for index, (genome, module) in zip(batch_indices, trained_pairs):
                 metrics = self.evaluate_op(genome, module, adapter)
+                metrics["training_optimizer_steps"] = float(getattr(module, "optimizer_steps", 0))
                 results[index] = Assessed(genome, metrics, self._score(genome, metrics), module)
 
         if serial_async is not None:
-            for index, (genome, metrics, fitness) in zip(serial_indices, serial_async.get()):
+            for index, (genome, metrics, fitness) in zip(serial_indices, wait_pool_result(serial_async)):
                 module = None if metrics.get("decode_failed") else self._decode(genome, adapter)
                 results[index] = Assessed(genome, metrics, fitness, module)
         return [item for item in results if item is not None]
@@ -344,6 +378,7 @@ class Evolver:
         pool = self._ensure_pool() if self.assess_workers > 1 else None
         pooled_adapter = self._pooled_adapter(adapter) if pool is not None else adapter
         results: list[tuple[Genome, dict[str, float], float] | None] = [None] * len(genomes)
+        accumulated_steps = [0.0] * len(genomes)
         alive = list(range(len(genomes)))
         current = list(genomes)
         for stage_index, delta in enumerate(deltas):
@@ -351,10 +386,12 @@ class Evolver:
             worker = partial(_assess_in_worker, adapter=pooled_adapter, train_op=staged_op, evaluate_op=self.evaluate_op, fitness=self.fitness, deadline=self.deadline)
             if pool is not None:
                 chunksize = max(1, len(alive) // (self.assess_workers * 4))
-                triples = pool.map(worker, [current[index] for index in alive], chunksize=chunksize)
+                triples = map_pool(pool, worker, [current[index] for index in alive], chunksize=chunksize)
             else:
                 triples = [worker(current[index]) for index in alive]
             for index, triple in zip(alive, triples):
+                accumulated_steps[index] += triple[1].get("training_optimizer_steps", 0.0)
+                triple[1]["training_optimizer_steps"] = accumulated_steps[index]
                 current[index] = triple[0]
                 results[index] = triple
             if stage_index < len(deltas) - 1:
@@ -385,7 +422,7 @@ class Evolver:
             deadline=self.deadline,
         )
         chunksize = max(1, len(genomes) // (self.assess_workers * 4))
-        results = pool.map(worker, genomes, chunksize=chunksize)
+        results = map_pool(pool, worker, genomes, chunksize=chunksize)
         return [Assessed(genome, metrics, fitness, None if metrics.get("decode_failed") else self._decode(genome, adapter)) for genome, metrics, fitness in results]
 
     def _pooled_adapter(self, adapter: _TaskPayload) -> "_TaskPayload | AdapterRef":
@@ -454,6 +491,8 @@ class Evolver:
             self._pool = None
             pool.terminate()
             pool.join()
+            if pool in _OWNED_POOLS:
+                _OWNED_POOLS.remove(pool)
 
     def release_task_adapter(self) -> None:
         """Release the main process's encoded payload when the scheduler switches tasks.
@@ -516,7 +555,7 @@ class Evolver:
                 self.topology_tabu.observe_evaluated("module", genome_to_dict(item.genome))
             self.topology_tabu.commit()  # durable only after the batch finished assessment
         self._apply_novelty(state.population, state, adapter)
-        state.best = max(state.population, key=lambda item: item.fitness)
+        state.best = max(state.population, key=fitness_order)
         self.species_history = state.species_history
         return state
 
@@ -536,7 +575,7 @@ class Evolver:
         for item in population:
             if item.descriptor is None and item.module is not None:
                 item.descriptor = compute_descriptor(item.module, probe)
-        scored = [item for item in population if item.descriptor is not None and item.module is not None]
+        scored = [item for item in population if item.descriptor is not None and evaluation_valid(item.metrics)]
         if not scored:
             return
         dimension = len(scored[0].descriptor or ())
@@ -556,13 +595,16 @@ class Evolver:
         state.generation += 1
         self.species_history = state.species_history
 
-    def _next_generation(
-        self,
-        assessed: list[Assessed],
-        ctx: MutationContext,
-        state: EvolverState,
-        adapter: Adapter,
-    ) -> list[Assessed]:
+    def prepare_generation(self, assessed: list[Assessed], state: EvolverState) -> tuple[list[Assessed | None], list[Genome], list[int]]:
+        """
+        Produce exactly the usual offspring before resumable assessment batches.
+        """
+        if self.fitness.objective_components:
+            for item in assessed:
+                if not evaluation_valid(item.metrics):
+                    item.objectives = [_FLOOR_FITNESS] * len(self.fitness.objective_components)
+        assessed = [item for item in assessed if evaluation_valid(item.metrics)] or assessed
+        ctx = self._context(state)
         from versal.evolution.genome import genome_to_dict
 
         state.topology_exhausted = False
@@ -577,7 +619,7 @@ class Evolver:
         if pareto:
             floor_vector = [_FLOOR_FITNESS] * len(self.fitness.objective_components)
             for item in assessed:
-                item.objectives = floor_vector.copy() if item.fitness <= _FLOOR_FITNESS else self.fitness.objectives(item.genome, item.metrics)
+                item.objectives = floor_vector.copy() if not evaluation_valid(item.metrics) else self.fitness.objectives(item.genome, item.metrics)
         plans = self.speciate(genomes, fitnesses, rng=state.rng, elitism=self.elitism, pop_size=self.pop_size)
         state.species_history.append({plan.species_id: len(plan.members) for plan in plans})
 
@@ -627,6 +669,16 @@ class Evolver:
         if self.topology_tabu is not None and child_slots == [] and any(plan.n_offspring > 0 for plan in plans):
             state.topology_exhausted = True
             self.topology_tabu.exhausted = True
+        return next_assessed, children, child_slots
+
+    def _next_generation(
+        self,
+        assessed: list[Assessed],
+        ctx: MutationContext,
+        state: EvolverState,
+        adapter: Adapter,
+    ) -> list[Assessed]:
+        next_assessed, children, child_slots = self.prepare_generation(assessed, state)
         assessed_children = self.assess_many(children, adapter, state) if children else []
         if self.topology_tabu is not None:
             self.topology_tabu.commit()  # a later crash must not cause this generation to repeat
@@ -639,14 +691,76 @@ class Evolver:
 
 _WORKER_RNG = random.Random(0)
 _SHARED_POOL: "Pool | None" = None
+_OWNED_POOLS: list[Any] = []
+
+
+def wait_pool_result(result: Any) -> Any:
+    """
+    Wait responsively while workers finish their current cooperative boundary.
+    """
+    import multiprocessing
+
+    from versal.utils.shutdown import active_shutdown
+
+    while True:
+        controller = active_shutdown()
+        if controller is not None:
+            _ = controller.requested
+        try:
+            return result.get(timeout=0.1)
+        except multiprocessing.TimeoutError:
+            continue
+
+
+def map_pool(pool: Any, worker: Any, items: Any, *, chunksize: int) -> Any:
+    """
+    Use interruptible waits while retaining the small inline-pool testing seam.
+    """
+    if not hasattr(pool, "map_async"):
+        return pool.map(worker, items, chunksize=chunksize)
+    return wait_pool_result(pool.map_async(worker, items, chunksize=chunksize))
+
+
+def close_assess_pools(*, force: bool = False) -> None:
+    """
+    Close every pool owned by this process; forced stops skip task release barriers.
+    """
+    global _SHARED_POOL
+    pools = list(_OWNED_POOLS)
+    _SHARED_POOL = None
+    for pool in pools:
+        if force:
+            # Let Pool stop its queue/worker handlers before terminating children.
+            # Killing an idle reader first can strand the queue's semaphore and
+            # deadlock Pool.terminate while it tries to drain that same queue.
+            pool.terminate()
+        else:
+            pool.close()
+        pool.join()
+        # Keep ownership until join succeeds: a second interrupt during ordinary
+        # cleanup must still find and terminate this pool on the forced path.
+        if pool in _OWNED_POOLS:
+            _OWNED_POOLS.remove(pool)
 
 
 def _spawn_assess_pool(workers: int, library_dir: str) -> "Pool":
     import multiprocessing as mp
+    import signal
+
+    from versal.utils.cancellation import cancellation_flag
 
     context = mp.get_context("spawn")  # torch/Metal-safe; also avoids fork issues on the Linux queues
     n = min(workers, mp.cpu_count() or workers)
-    return context.Pool(processes=n, initializer=_init_worker, initargs=(library_dir,))
+    # A spawned interpreter imports torch before its initializer runs. Block SIGINT
+    # across spawn, then ignore/unblock it in the worker, to cover that window too.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT}) if hasattr(signal, "pthread_sigmask") else None
+    try:
+        pool = context.Pool(processes=n, initializer=_init_worker, initargs=(library_dir, cancellation_flag()))
+        _OWNED_POOLS.append(pool)
+        return pool
+    finally:
+        if mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
 
 def create_assess_pool(workers: int, library_dir: str) -> "Pool":
@@ -697,7 +811,7 @@ def _release_pool_task_adapters(pool: "Pool") -> None:
         # Each task pauses briefly after clearing its slot.  That keeps one fast worker from
         # consuming the whole queue and makes the returned PID set an explicit acknowledgement
         # from every live worker, rather than a best-effort broadcast.
-        acknowledgements = pool.map(_release_worker_task_adapter, range(max(1, len(expected) * 2)), chunksize=1)
+        acknowledgements = map_pool(pool, _release_worker_task_adapter, range(max(1, len(expected) * 2)), chunksize=1)
         seen.update(int(pid) for pid in acknowledgements)
     missing = sorted(expected - seen)
     if missing:
@@ -723,13 +837,22 @@ def _close_shared_pool() -> None:
 _WORKER_LIBRARY: "ModuleLibrary | None" = None
 
 
-def _init_worker(library_dir: str) -> None:
+def _init_worker(library_dir: str, cancel_flag: Any = None) -> None:
     """Per-worker bootstrap for the process pool. First scrub ClearML's master-task env so a worker can
     never decide it is a ClearML subprocess and stall attaching to the server (workers are pure compute).
     Then pin torch to one intra-op thread (N workers x 1 thread map cleanly to N cores; the kernels are
     too small for intra-op threading to help) and open the on-disk library once (shared by the macro
     resolver and composition assembly)."""
     import os
+    import signal
+
+    from versal.utils.cancellation import install_cancellation_flag
+
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    if hasattr(signal, "pthread_sigmask"):
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+    if cancel_flag is not None:
+        install_cancellation_flag(cancel_flag)
 
     os.environ.pop("CLEARML_PROC_MASTER_ID", None)
     os.environ.pop("TRAINS_PROC_MASTER_ID", None)
@@ -809,9 +932,10 @@ def _assess_in_worker(
         return genome, _floored_metrics(), _FLOOR_FITNESS
     genome, module = train_op(genome, module, adapter.encoded, rng=_WORKER_RNG, deadline=deadline)
     if expired(deadline):
-        metrics = _floored_metrics() | {"deadline_skipped": 1.0}
+        metrics = _floored_metrics() | {"deadline_skipped": 1.0, "training_optimizer_steps": float(getattr(module, "optimizer_steps", 0))}
         return genome, metrics, _FLOOR_FITNESS
     metrics = evaluate_op(genome, module, adapter)
+    metrics["training_optimizer_steps"] = float(getattr(module, "optimizer_steps", 0))
     stamp_complexity_metrics(genome, metrics, _WORKER_LIBRARY)
     return genome, metrics, fitness(genome, metrics)
 

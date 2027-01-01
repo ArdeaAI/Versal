@@ -6,7 +6,6 @@ task cursor, the RNG state, the scheduler cursors, the species niches, and the h
 state. The library is file-persistent and append-only, so it checkpoints itself.
 """
 
-import json
 import random
 from pathlib import Path
 from typing import Any
@@ -24,21 +23,34 @@ def deserialize_rng(data: dict[str, Any]) -> random.Random:
 
 
 def write_checkpoint(directory: Path, payload: dict[str, Any]) -> Path:
+    from versal.compact_state import write_document
+
     path = directory / "checkpoint.json"
-    path.write_text(json.dumps(payload, indent=2))
+    write_document(path, payload, ("loop_state", "loop", "search_state", "search", "torch_rng"))
     return path
 
 
 def read_checkpoint(directory: Path) -> dict[str, Any]:
-    return json.loads((directory / "checkpoint.json").read_text())
+    from versal.compact_state import read_document
+
+    return read_document(directory / "checkpoint.json")
 
 
 def build_orchestrated_payload(
-    *, task_cursor: int, rng: random.Random, scheduler: Any, speciator: Any, loop_state: dict[str, Any], attempts: list[dict[str, Any]], counters: dict[str, int]
+    *,
+    task_cursor: int,
+    rng: random.Random,
+    scheduler: Any,
+    speciator: Any,
+    loop_state: dict[str, Any],
+    attempts: list[dict[str, Any]],
+    counters: dict[str, int],
+    search_state: dict[str, Any] | None = None,
+    pending_task: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """The orchestrated run's between-task resumable state. The library is file-persistent and
     append-only, so it checkpoints itself; an in-flight task simply restarts from its lookup step."""
-    return {
+    payload = {
         "task_cursor": task_cursor,
         "rng": serialize_rng(rng),
         "schedule": scheduler.state_dict(),
@@ -47,6 +59,14 @@ def build_orchestrated_payload(
         "attempts": attempts,
         "counters": counters,
     }
+    if pending_task is not None:
+        payload["pending_task"] = pending_task
+    if search_state is not None:
+        from versal.strategy_sessions import capture_torch_rng
+
+        payload["search_state"] = search_state
+        payload["torch_rng"] = capture_torch_rng()
+    return payload
 
 
 def latest_task_checkpoint_dir(run_directory: Path) -> Path | None:

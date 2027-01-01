@@ -6,17 +6,21 @@
     "configs/full.toml",
     "configs/full_cluster-lattice.toml",
     "configs/full_cluster.toml",
+    "configs/fullish_light.toml",
     "configs/preflight-lattice.toml",
     "configs/preflight.toml",
-    "configs/smoke.toml"
+    "configs/review_hour.toml",
+    "configs/smoke.toml",
+    "configs/xor_repro.toml"
   ],
   "canonical_config": "configs/smoke.toml",
-  "canonical_config_sha256": "5987dface97c1e31d77c2e2b778c5a6e02f66102190d9ed7783b3eccd683967b",
+  "canonical_config_sha256": "73e18904e301eb24c3e1b900a12c6d0dc6a6b0df7cebe37e77587a3a96ed7b10",
   "config_keys": [
     "dataset.min_fixed_query_samples",
     "dataset.n_samples",
     "dataset.source",
     "dataset.support_fraction",
+    "evolution.assessment_batch_size",
     "evolution.composition.catalog_width_tolerance",
     "evolution.composition.crossover.kind",
     "evolution.composition.crossover.rate",
@@ -28,9 +32,12 @@
     "evolution.composition.max_inline_depth",
     "evolution.composition.mutation.add_comp_edge_prob",
     "evolution.composition.mutation.add_module_node_prob",
+    "evolution.composition.mutation.bypass_module_prob",
     "evolution.composition.mutation.operators",
     "evolution.composition.mutation.perturb_glue_prob",
     "evolution.composition.mutation.perturb_glue_sigma",
+    "evolution.composition.mutation.remove_comp_edge_prob",
+    "evolution.composition.mutation.remove_module_node_prob",
     "evolution.composition.mutation.switch_ref_prob",
     "evolution.composition.mutation.toggle_comp_edge_prob",
     "evolution.composition.pop_size",
@@ -116,7 +123,7 @@
     "fitness.w_bounded_negative_support_loss",
     "fitness.w_complexity_penalty",
     "fitness.w_hidden_penalty",
-    "fitness.w_support_accuracy",
+    "fitness.w_support_quality",
     "fitness.w_weight_robustness",
     "library.admission",
     "library.gc",
@@ -139,7 +146,7 @@
     "orchestrator.cross_validation.enabled",
     "orchestrator.cross_validation.max_folds",
     "orchestrator.cross_validation.min_folds",
-    "orchestrator.cross_validation.pass_fraction",
+    "orchestrator.cross_validation.policy_version",
     "orchestrator.cross_validation.reserve_fraction",
     "orchestrator.cross_validation.reserve_max_seconds",
     "orchestrator.cross_validation.reserve_min_seconds",
@@ -164,22 +171,9 @@
     "orchestrator.evolve",
     "orchestrator.evolve_budget.composition",
     "orchestrator.evolve_budget.direct",
-    "orchestrator.evolve_budget.field",
     "orchestrator.evolve_budget.grammar",
     "orchestrator.evolve_budget.routed",
-    "orchestrator.field.assess_workers",
-    "orchestrator.field.audit_sites",
-    "orchestrator.field.elitism",
-    "orchestrator.field.evaluate.kind",
-    "orchestrator.field.pop_size",
-    "orchestrator.field.train.kind",
-    "orchestrator.field.train.lr",
-    "orchestrator.field.train.steps",
-    "orchestrator.field.train.weight_decay",
-    "orchestrator.field.train.writeback",
-    "orchestrator.field.train_sites",
-    "orchestrator.field.verify_chunk_size",
-    "orchestrator.field.verify_top_k",
+    "orchestrator.evolve_budget.spatial",
     "orchestrator.floor",
     "orchestrator.grammar.candidates_per_production",
     "orchestrator.grammar.composition_sizes",
@@ -237,6 +231,22 @@
     "orchestrator.routed.weight_decay",
     "orchestrator.routed.zero_shot_accept",
     "orchestrator.search_metric",
+    "orchestrator.search_policy",
+    "orchestrator.spatial.assess_workers",
+    "orchestrator.spatial.chunk_size",
+    "orchestrator.spatial.crossover.kind",
+    "orchestrator.spatial.elitism",
+    "orchestrator.spatial.evaluate.kind",
+    "orchestrator.spatial.init.kind",
+    "orchestrator.spatial.max_activation_cells",
+    "orchestrator.spatial.max_expanded_edges",
+    "orchestrator.spatial.mutation.operators",
+    "orchestrator.spatial.pop_size",
+    "orchestrator.spatial.train.kind",
+    "orchestrator.spatial.train.lr",
+    "orchestrator.spatial.train.steps",
+    "orchestrator.spatial.train.weight_decay",
+    "orchestrator.spatial.train.writeback",
     "orchestrator.spatial_patches_n_patches",
     "orchestrator.stall_epsilon",
     "orchestrator.stall_generations",
@@ -292,13 +302,16 @@
     "orchestrator.direct",
     "orchestrator.direct.train",
     "orchestrator.evolve_budget",
-    "orchestrator.field",
-    "orchestrator.field.evaluate",
-    "orchestrator.field.train",
     "orchestrator.grammar",
     "orchestrator.refine",
     "orchestrator.routed",
     "orchestrator.routed.lifecycle",
+    "orchestrator.spatial",
+    "orchestrator.spatial.crossover",
+    "orchestrator.spatial.evaluate",
+    "orchestrator.spatial.init",
+    "orchestrator.spatial.mutation",
+    "orchestrator.spatial.train",
     "orchestrator.wall",
     "run",
     "run.duration",
@@ -318,7 +331,8 @@
     "run_matrix": "versal.tools.run_matrix:main",
     "run_report": "versal.tools.run_report:main",
     "rung_doctor": "versal.tools.rung_doctor:main",
-    "runtime_inventory": "versal.tools.runtime_inventory:main"
+    "runtime_inventory": "versal.tools.runtime_inventory:main",
+    "xor_repro": "versal.tools.xor_repro:main"
   },
   "registries": {
     "comp_crossover": [
@@ -328,13 +342,24 @@
     "comp_mutation": [
       "add_comp_edge",
       "add_module_node",
+      "bypass_module",
       "perturb_glue",
+      "remove_comp_edge",
+      "remove_module_node",
       "switch_ref",
       "toggle_comp_edge"
     ],
+    "contract_score": [
+      "balanced",
+      "binary",
+      "continuous",
+      "exact",
+      "multilabel"
+    ],
     "crossover": [
       "neat",
-      "none"
+      "none",
+      "spatial"
     ],
     "decompose": [
       "input_subsets",
@@ -353,7 +378,8 @@
       "direct",
       "field",
       "grammar",
-      "routed"
+      "routed",
+      "spatial"
     ],
     "fitness": [
       "bounded_negative_query_loss",
@@ -371,6 +397,7 @@
       "query_task_exact",
       "support_accuracy",
       "support_gain_over_baseline",
+      "support_quality",
       "support_task_exact",
       "weight_robustness"
     ],
@@ -378,7 +405,8 @@
       "cppn",
       "factored",
       "minimal",
-      "sparse"
+      "sparse",
+      "spatial_minimal"
     ],
     "init_estimator": [
       "cppn",
@@ -393,6 +421,9 @@
     ],
     "loop": [
       "hierarchical"
+    ],
+    "module_representation": [
+      "spatial"
     ],
     "mutation": [
       "add_connection",
@@ -414,6 +445,17 @@
       "prune_and_regrow",
       "remove_connection",
       "remove_hidden_node",
+      "spatial_add_node",
+      "spatial_bind",
+      "spatial_connect",
+      "spatial_group",
+      "spatial_prune",
+      "spatial_recurrent",
+      "spatial_repeat",
+      "spatial_reuse",
+      "spatial_share",
+      "spatial_split",
+      "spatial_weights",
       "split_node",
       "toggle_connection",
       "tweak_refine_steps",
@@ -434,6 +476,14 @@
       "neat",
       "none"
     ],
+    "strategy_session": [
+      "composition",
+      "direct",
+      "field",
+      "grammar",
+      "routed",
+      "spatial"
+    ],
     "train": [
       "gradient",
       "gradient_refine",
@@ -444,6 +494,10 @@
       "gradient_batched",
       "gradient_refine",
       "gradient_scheduled"
+    ],
+    "training_objective": [
+      "contract_balanced_v1",
+      "legacy"
     ]
   },
   "run_paths": [
@@ -469,8 +523,18 @@
     },
     {
       "access": "read-write",
+      "condition": "checksummed content history bounds exposure of inherited and inlined weights",
+      "path": "<library_dir>/training_provenance.json"
+    },
+    {
+      "access": "read-write",
       "condition": "library entry load, admission, statistics, and optional run-end GC",
       "path": "<library_dir>/entries/<key>.json"
+    },
+    {
+      "access": "read-write",
+      "condition": "lossless typed-array payloads for new large entries",
+      "path": "<library_dir>/entries/<key>.<digest>.npz"
     },
     {
       "access": "read-write",
@@ -489,8 +553,58 @@
     },
     {
       "access": "read-write",
-      "condition": "grammar strategy rebuilds after the live library key set changes",
+      "condition": "atomic publication of a complete grammar snapshot",
       "path": "<library_dir>/grammar/grammar.json"
+    },
+    {
+      "access": "read-write",
+      "condition": "completed grammar snapshot identity and mining parameters",
+      "path": "<library_dir>/grammar/catalog.json"
+    },
+    {
+      "access": "read-write",
+      "condition": "unfinished grammar cursor at a task or shutdown boundary",
+      "path": "<library_dir>/grammar/preparation.json"
+    },
+    {
+      "access": "read-write",
+      "condition": "cached immutable-entry motif evidence",
+      "path": "<library_dir>/grammar/evidence/<digest>.json"
+    },
+    {
+      "access": "read-write",
+      "condition": "interleaved search stores task incumbents and population snapshot references",
+      "path": "<library_dir>/search/index.json"
+    },
+    {
+      "access": "read",
+      "condition": "legacy immutable population snapshots",
+      "path": "<library_dir>/search/<task>-<sha256>.json.gz"
+    },
+    {
+      "access": "read",
+      "condition": "legacy version-one embedded-manifest population snapshots",
+      "path": "<library_dir>/search/<task>-<sha256>.npz"
+    },
+    {
+      "access": "read-write",
+      "condition": "immutable population, pending work, and RNG metadata",
+      "path": "<library_dir>/search/<task>-<sha256>.json"
+    },
+    {
+      "access": "read-write",
+      "condition": "standard NumPy arrays referenced by search snapshot JSON",
+      "path": "<library_dir>/search/<task>.snapshot.<digest>.npz"
+    },
+    {
+      "access": "read-write",
+      "condition": "immutable shared numeric arrays of at least 1 MiB",
+      "path": "<library_dir>/search/arrays/<sha256>.npz"
+    },
+    {
+      "access": "read-write",
+      "condition": "immutable lazy router shards during held-out candidate reporting; removed afterward",
+      "path": "<system temp>/versal-router-report-*/"
     },
     {
       "access": "delete",
@@ -499,13 +613,18 @@
     },
     {
       "access": "write",
-      "condition": "routed expert set changes",
+      "condition": "routed experts, traffic, contracts, or saved task solutions change",
       "path": "<library_dir>/images/overmind.png"
     },
     {
       "access": "write",
       "condition": "full overmind portrait is written; retired experts are compacted out",
       "path": "<library_dir>/images/overmind_pruned.png"
+    },
+    {
+      "access": "write",
+      "condition": "contract-focused PNGs and their derived index refresh when saved solution scenes change",
+      "path": "<library_dir>/images/paths/"
     },
     {
       "access": "write",
@@ -563,6 +682,16 @@
       "path": "<run_dir>/checkpoint.json"
     },
     {
+      "access": "read-write",
+      "condition": "lossless rolling checkpoint arrays",
+      "path": "<run_dir>/checkpoint.<digest>.npz"
+    },
+    {
+      "access": "read-write",
+      "condition": "lossless task checkpoint arrays",
+      "path": "<run_dir>/task_<NNNN>/checkpoint.<digest>.npz"
+    },
+    {
       "access": "write",
       "condition": "task admits a library entry",
       "path": "<run_dir>/task_<NNNN>/stats.json"
@@ -597,12 +726,14 @@
     "evolution",
     "experiment_name",
     "experiment_type",
+    "finalization_reserve_seconds",
     "fitness",
     "generations",
     "hyperparameters",
     "library",
     "log_level",
     "machine_env",
+    "max_run_seconds",
     "min_fixed_query_samples",
     "ml_lib",
     "n_samples",

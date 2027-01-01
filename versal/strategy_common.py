@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable
 
+from versal.evaluation_evidence import evaluation_valid
 from versal.evolution.composition import CompositionGenome
 from versal.evolution.evolver import Assessed
 from versal.evolution.genome import Genome, InnovationTracker
@@ -40,9 +41,10 @@ class StrategyRuntime:
     shutdown_requested: Callable[[], bool] | None = None
     topology_tabu: "TopologyTabuSession | None" = None
     deadline: float | None = None
+    search_lineage: str | None = None
 
     def accepted(self, item: Any) -> bool:
-        return self.accepts(item) if self.accepts is not None else self.metric_of(item) >= self.accept_threshold
+        return evaluation_valid(item.metrics) and (self.accepts(item) if self.accepts is not None else self.metric_of(item) >= self.accept_threshold)
 
     def should_stop(self) -> bool:
         return self.deadline_exceeded is not None and self.deadline_exceeded()
@@ -77,24 +79,27 @@ class StrategyResult:
     field_template: dict[str, Any] | None = None
     representation: str | None = None
     skip_reason: str | None = None
+    candidate_id: str | None = None
+    phase: str | None = None
+    strategy_evidence: dict[str, Any] = field(default_factory=dict)
+    strategy_work: dict[str, dict[str, float]] = field(default_factory=dict)
+    refinement_generations: int = 0
+    preparation_steps: int = 0
+    strategy_status: dict[str, dict[str, str]] = field(default_factory=dict)
 
     @property
     def has_report_candidate(self) -> bool:
         """Whether a support-selected payload is available for held-out reporting."""
 
-        return (
-            self.champion_comp is not None
-            or self.champion_genome is not None
-            or self.report_candidate_comp is not None
-            or self.report_candidate_genome is not None
-            or self.report_candidate_routed is not None
-        )
+        champion = self.has_admissible_champion
+        report = self.report_candidate_comp is not None or self.report_candidate_genome is not None or self.report_candidate_routed is not None
+        return champion or (report and evaluation_valid(self.report_candidate_metrics or self.champion_metrics))
 
     @property
     def has_admissible_champion(self) -> bool:
         """Whether this result carries an executable payload that can satisfy the solve contract."""
 
-        return self.champion_comp is not None or self.champion_genome is not None or self.champion_routed is not None
+        return evaluation_valid(self.champion_metrics) and (self.champion_comp is not None or self.champion_genome is not None or self.champion_routed is not None)
 
 
 def _module_size_metrics(champion: Genome, population: list[Assessed]) -> dict[str, float]:

@@ -57,7 +57,7 @@ def build_evolver(config: dict[str, Any]) -> "Evolver":
     """Assemble an `Evolver` from the nested `[evolution]`/`[substrate]`/`[fitness]` config tables."""
     # Local imports keep the operator modules (which import Registry from here) free of a cycle,
     # while still triggering their @register side effects.
-    from versal.evolution import crossover, evaluate, fitness, init, mutation, selection, speciation, train
+    from versal.evolution import crossover, evaluate, fitness, init, mutation, selection, spatial_ops, speciation, train  # noqa: F401
     from versal.evolution.evolver import Evolver
     from versal.reference_depth import configured_max_inline_depth
 
@@ -198,6 +198,7 @@ def build_evolver(config: dict[str, Any]) -> "Evolver":
 
     return Evolver(
         pop_size=int(evolution.get("pop_size", 64)),
+        assessment_batch_size=max(1, int(evolution.get("assessment_batch_size", 4))),
         elitism=int(evolution.get("elitism", 1)),
         assess_workers=resolve_worker_count(evolution.get("assess_workers", 0)),
         library_dir=str(config.get("library_dir", "library")),

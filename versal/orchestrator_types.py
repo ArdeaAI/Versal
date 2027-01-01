@@ -25,12 +25,15 @@ class Attempt:
     refine_generations: int = 0
     seconds: float = 0.0
     stage_seconds: dict[str, float] = field(default_factory=dict)
+    lifecycle_seconds: dict[str, float] = field(default_factory=dict)
     sample_metrics: dict[str, float] = field(default_factory=dict)
     size_metrics: dict[str, float] = field(default_factory=dict)
     resource_metrics: dict[str, float] = field(default_factory=dict)
     report_metric: float | None = None
     report_strategy: str | None = None
     report_representation: str | None = None
+    quality: dict[str, dict[str, Any]] = field(default_factory=dict)
+    strategy_evidence: dict[str, Any] = field(default_factory=dict)
     task_metrics: dict[str, float] = field(default_factory=dict)
     strategy_metrics: dict[str, float] = field(default_factory=dict)
     validation_status: str = "not_run"
@@ -41,6 +44,20 @@ class Attempt:
     support_status: str = "legacy_missing"
     query_status: str = "legacy_missing"
     representation: str | None = None
+    candidate_id: str | None = None
+    reported_candidate_id: str | None = None
+    acceptance_reason: str | None = None
+    termination_reason: str | None = None
+    executable_status: str | None = None
+    distillation_status: str | None = None
+    acceptance_scope: str = "full_contract"
+    observed_labels: list[int] = field(default_factory=list)
+    acceptance_value: float | None = None
+    acceptance_threshold: float | None = None
+    selected_support_accuracy: float | None = None
+    phase: str | None = None
+    strategy_work: dict[str, dict[str, float]] = field(default_factory=dict)
+    strategy_status: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -60,6 +77,8 @@ class Attempt:
             data["seconds"] = self.seconds
         if self.stage_seconds:
             data["stage_seconds"] = self.stage_seconds
+        if self.lifecycle_seconds:
+            data["lifecycle_seconds"] = self.lifecycle_seconds
         if self.sample_metrics:
             data["sample_metrics"] = self.sample_metrics
         if self.size_metrics:
@@ -72,6 +91,12 @@ class Attempt:
             data["report_strategy"] = self.report_strategy
         if self.report_representation is not None:
             data["report_representation"] = self.report_representation
+        if self.quality:
+            data["quality"] = self.quality
+        if self.strategy_evidence:
+            data["strategy_evidence"] = self.strategy_evidence
+        data["acceptance_scope"] = self.acceptance_scope
+        data["observed_labels"] = self.observed_labels
         if self.task_metrics:
             data["task_metrics"] = self.task_metrics
         if self.strategy_metrics:
@@ -92,6 +117,24 @@ class Attempt:
             )
         if self.representation is not None:
             data["representation"] = self.representation
+        for name in (
+            "candidate_id",
+            "reported_candidate_id",
+            "acceptance_reason",
+            "termination_reason",
+            "executable_status",
+            "distillation_status",
+            "acceptance_value",
+            "acceptance_threshold",
+            "selected_support_accuracy",
+            "phase",
+        ):
+            if (value := getattr(self, name)) is not None:
+                data[name] = value
+        if self.strategy_work:
+            data["strategy_work"] = self.strategy_work
+        if self.strategy_status:
+            data["strategy_status"] = self.strategy_status
         return data
 
     @classmethod
@@ -109,12 +152,15 @@ class Attempt:
             refine_generations=int(data.get("refine_generations", 0)),
             seconds=float(data.get("seconds", 0.0)),
             stage_seconds=dict(data.get("stage_seconds", {})),
+            lifecycle_seconds=dict(data.get("lifecycle_seconds", {})),
             sample_metrics=dict(data.get("sample_metrics", {})),
             size_metrics=dict(data.get("size_metrics", {})),
             resource_metrics=dict(data.get("resource_metrics", {})),
             report_metric=float(data["report_metric"]) if data.get("report_metric") is not None else None,
             report_strategy=str(data["report_strategy"]) if data.get("report_strategy") is not None else None,
             report_representation=str(data["report_representation"]) if data.get("report_representation") is not None else None,
+            quality=dict(data.get("quality", {})),
+            strategy_evidence=dict(data.get("strategy_evidence", {})),
             task_metrics={str(key): float(value) for key, value in data.get("task_metrics", {}).items()},
             strategy_metrics={str(key): float(value) for key, value in data.get("strategy_metrics", {}).items()},
             validation_status=str(data.get("validation_status", "not_run")),
@@ -125,6 +171,20 @@ class Attempt:
             support_status=str(data.get("support_status", "legacy_missing")),
             query_status=str(data.get("query_status", "legacy_missing")),
             representation=str(data["representation"]) if data.get("representation") is not None else None,
+            candidate_id=data.get("candidate_id"),
+            reported_candidate_id=data.get("reported_candidate_id"),
+            acceptance_reason=data.get("acceptance_reason"),
+            termination_reason=data.get("termination_reason"),
+            executable_status=data.get("executable_status"),
+            distillation_status=data.get("distillation_status"),
+            acceptance_scope=data.get("acceptance_scope", "full_contract"),
+            observed_labels=list(data.get("observed_labels", [])),
+            acceptance_value=data.get("acceptance_value"),
+            acceptance_threshold=data.get("acceptance_threshold"),
+            selected_support_accuracy=data.get("selected_support_accuracy"),
+            phase=data.get("phase"),
+            strategy_work=dict(data.get("strategy_work", {})),
+            strategy_status=dict(data.get("strategy_status", {})),
         )
 
 
@@ -139,6 +199,8 @@ class Solution:
     query_accuracy: float | None = None
     support_status: str = "legacy_missing"
     query_status: str = "legacy_missing"
+    acceptance_scope: str = "full_contract"
+    observed_labels: list[int] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -159,6 +221,8 @@ def refinement_improves(candidate: RefinementRank, incumbent: RefinementRank, *,
     solution and never treats an equal candidate as an improvement.
     """
     if not (math.isfinite(candidate.metric) and math.isfinite(candidate.robustness)):
+        return False
+    if incumbent.metric == 1.0 and candidate.metric < 1.0:
         return False
     if candidate.metric > incumbent.metric + metric_epsilon:
         return True

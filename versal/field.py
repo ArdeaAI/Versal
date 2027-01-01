@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import json
-import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Iterable
 
 import torch
 
-from versal.dataset.icarus import Axis, EncodedTask, Field, FieldDescriptor, Level0Encoder, Task, ValueType, as_logits, model_output_features
+from versal.dataset.icarus import Axis, EncodedTask, Field, FieldDescriptor, Level0Encoder, Task, ValueType, as_logits, model_output_features, support_loader
 from versal.evaluation import split_metrics_from_raw
 from versal.evolution.genome import Genome, genome_from_dict
 from versal.substrate import SubstrateModule, decode_module
+from versal.utils.deadline import expired
 
 if TYPE_CHECKING:
     from versal.library import ModuleLibrary
@@ -161,7 +161,7 @@ def gather_local_multiscale_v1(field: Field, positions: torch.Tensor, *, deadlin
     offsets = [(dy, dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1)]
     offsets.extend((dy * dilation, dx * dilation) for dilation in (2, 4, 8) for dy, dx in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)))
     for dy, dx in offsets:
-        if deadline is not None and time.perf_counter() >= deadline:
+        if expired(deadline):
             raise TimeoutError("deadline expired during field offset gathering")
         rr, cc = rows + dy, cols + dx
         inside = (rr >= 0) & (rr < height) & (cc >= 0) & (cc < width)
@@ -175,7 +175,7 @@ def gather_local_multiscale_v1(field: Field, positions: torch.Tensor, *, deadlin
         counts = torch.zeros_like(sums)
         for dy in range(-radius, radius + 1):
             for dx in range(-radius, radius + 1):
-                if deadline is not None and time.perf_counter() >= deadline:
+                if expired(deadline):
                     raise TimeoutError("deadline expired during field pooling")
                 rr, cc = rows + dy, cols + dx
                 inside = (rr >= 0) & (rr < height) & (cc >= 0) & (cc < width)
@@ -258,7 +258,7 @@ def encode_sites(task: Task, sites: list[FieldSite], contract: FieldContract, *,
     for pair_index, selected in sorted(by_pair.items()):
         input_field, target_field = task.support[pair_index]
         for start in range(0, len(selected), max(1, chunk_size)):
-            if deadline is not None and time.perf_counter() >= deadline:
+            if expired(deadline):
                 raise TimeoutError("deadline expired during field feature preparation")
             chunk = selected[start : start + chunk_size]
             positions = torch.tensor([(site.row, site.column) for site in chunk], dtype=torch.long)
@@ -274,7 +274,9 @@ def encode_sites(task: Task, sites: list[FieldSite], contract: FieldContract, *,
         targets = targets.long()
     input_descriptor = FieldDescriptor((Axis.EXTRA,), ValueType.CONTINUOUS, None, None)
     target_descriptor = FieldDescriptor((Axis.EXTRA,), target_type, contract.output_n_classes, contract.output_value_range)
-    return EncodedTask((features, input_descriptor), (targets, masks, target_descriptor), None, None)
+    from versal.scoring import with_shapes
+
+    return with_shapes(EncodedTask((features, input_descriptor), (targets, masks, target_descriptor), None, None), (features.shape[1],), (targets.shape[1],))
 
 
 class FieldAdapter:
@@ -316,7 +318,14 @@ def evaluate_field_module(
     chunk_size: int = 32768,
     deadline: float | None = None,
 ) -> dict[str, float]:
+    from versal.evaluation import encode
+    from versal.scoring import ScoreContext, metrics_from_stats, pooled_metrics
+    from versal.spatial import encode_field
+
     pairs = task.support if split == "support" else task.query
+    support_inputs, _ = support_loader(task)
+    context = ScoreContext.fit(encode(Task(task.meta, task.support, []), Level0Encoder(support_inputs.data[0].numel())))
+    evidence = []
     encoder = Level0Encoder(field_feature_width(contract.input_channels))
     weighted_accuracy = 0.0
     weighted_loss = 0.0
@@ -326,8 +335,16 @@ def evaluate_field_module(
         for input_field, target_field in pairs:
             _target_data, target_valid = _channel_first(target_field)
             positions = target_valid.any(dim=0).nonzero()
+            bound = context.bind_shapes(tuple(input_field.data.shape), tuple(target_field.data.shape))
+            h, w = target_field.axes.index(Axis.HEIGHT), target_field.axes.index(Axis.WIDTH)
+            order = [index for index in range(target_field.data.ndim) if index not in (h, w)] + [h, w]
+            indices = torch.arange(target_field.data.numel()).reshape(target_field.data.shape).permute(order).reshape_as(target_valid)
+            data, _ = encode_field(input_field, tuple(input_field.data.shape))
+            copied = bound._copy(data.unsqueeze(0), bound.baseline, torch.Size((1, target_field.data.numel())))
+            constants = bound.constant if copied is None else copied.flatten()
+            pair_evidence = []
             for start in range(0, len(positions), max(1, chunk_size)):
-                if deadline is not None and time.perf_counter() >= deadline:
+                if expired(deadline):
                     raise TimeoutError(f"deadline expired during field {split} verification")
                 chunk = positions[start : start + chunk_size]
                 features = gather_local_multiscale_v1(input_field, chunk, deadline=deadline)
@@ -337,13 +354,30 @@ def evaluate_field_module(
                     target = target.long()
                 raw = as_logits(module(features), descriptor, contract.output_channels)
                 accuracy, loss = split_metrics_from_raw(raw, target, mask, descriptor, encoder)
+                selected = indices[:, chunk[:, 0], chunk[:, 1]].T
+                chunk_context = replace(bound, constant=constants[selected], scale=bound.scale[selected], input_shape=(), output_shape=())
+                pair_evidence.append(chunk_context.metrics(raw, target, mask, features, split=split))
                 valid_count = int((~mask).sum())
                 weighted_accuracy += accuracy * valid_count
                 weighted_loss += loss * valid_count
                 valid_total += valid_count
                 sites_total += len(chunk)
+            combined = pooled_metrics(pair_evidence, split=split)
+            if context.kind == "exact" and combined:
+                prefix = f"{split}_score_stat_"
+                stats = {key.removeprefix(prefix): value for key, value in combined.items() if key.startswith(prefix)}
+                stats.update(
+                    exact=float(stats["correct"] == stats["valid"] and stats["valid"] > 0),
+                    examples=1.0,
+                    baseline_exact=float(stats["baseline_correct"] == stats["valid"] and stats["valid"] > 0),
+                    baseline_examples=1.0,
+                )
+                combined = metrics_from_stats(stats, split)
+            evidence.append(combined)
     prefix = "support" if split == "support" else "query"
     return {
+        **pooled_metrics(evidence, split=split),
+        f"{prefix}_baseline_kind": float({"constant": 0, "identity": 1, "last_time": 2}[context.baseline]),
         f"{prefix}_accuracy": weighted_accuracy / max(1, valid_total),
         f"{prefix}_loss": weighted_loss / max(1, valid_total),
         f"{prefix}_sites": float(sites_total),
@@ -379,7 +413,7 @@ def predict_field(module: SubstrateModule, input_field: Field, contract: FieldCo
     encoder = Level0Encoder(field_feature_width(contract.input_channels))
     with torch.no_grad():
         for start in range(0, len(positions), max(1, chunk_size)):
-            if deadline is not None and time.perf_counter() >= deadline:
+            if expired(deadline):
                 raise TimeoutError("deadline expired during field inference")
             features = gather_local_multiscale_v1(input_field, positions[start : start + chunk_size], deadline=deadline)
             raw = as_logits(module(features), descriptor, contract.output_channels)

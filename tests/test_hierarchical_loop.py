@@ -190,7 +190,7 @@ def test_attribution_credits_champion_spares_referenced_decays_unreferenced() ->
     species_id = sorted(state.species_champions)[0]
     for module in state.modules:
         module.fitness = 0.5
-    item = AssessedComposition(comp=_live_comp(species_id, 8, 2), metrics={}, fitness=0.7, net=None)
+    item = AssessedComposition(comp=_live_comp(species_id, 8, 2), metrics={"support_accuracy": 0.7}, fitness=0.7, net=None)
     loop._attribute([item], state)
     champion_index = state.species_champion_index[species_id]
     assert state.modules[champion_index].fitness == 0.7
@@ -207,7 +207,7 @@ def test_decay_never_rewards_negative_fitness() -> None:
     species_id = sorted(state.species_champions)[0]
     for module in state.modules:
         module.fitness = -0.5
-    item = AssessedComposition(comp=_live_comp(species_id, 8, 2), metrics={}, fitness=0.7, net=None)
+    item = AssessedComposition(comp=_live_comp(species_id, 8, 2), metrics={"support_accuracy": 0.7}, fitness=0.7, net=None)
     loop._attribute([item], state)
     champion_index = state.species_champion_index[species_id]
     assert state.modules[champion_index].fitness == 0.7
@@ -241,7 +241,7 @@ def test_attribution_bumps_library_stats(tmp_path: Path, solving_genome) -> None
     state = loop.fresh_state(random.Random(0))
     comp = _live_comp(sorted(state.species_champions)[0], 8, 2)
     comp.nodes[1] = CompNodeGene(1, CompNodeKind.MODULE, f"library:{key}", 4, 1)
-    loop._attribute([AssessedComposition(comp=comp, metrics={}, fitness=0.6, net=None)], state)
+    loop._attribute([AssessedComposition(comp=comp, metrics={"support_accuracy": 0.6}, fitness=0.6, net=None)], state)
     assert library.load(key).stats["use_count"] == 1
 
 

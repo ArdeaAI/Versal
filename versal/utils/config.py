@@ -111,6 +111,10 @@ class Config:
 
         generations = duration.get("generations", 100)
         pop_size = evolution.get("pop_size", 64)
+        max_run_seconds = float(duration.get("max_seconds", 0))
+        finalization_reserve_seconds = float(duration.get("finalization_reserve_seconds", 0))
+        if max_run_seconds < 0 or finalization_reserve_seconds < 0 or (max_run_seconds > 0 and finalization_reserve_seconds >= max_run_seconds):
+            raise ValueError("run.duration requires 0 <= finalization_reserve_seconds < max_seconds")
 
         normalized: dict[str, Any] = {
             # Run settings consumed by Pipeline/Proctor.
@@ -131,6 +135,8 @@ class Config:
             "dataset": dataset.get("source", ""),
             # Run shape the trial reads directly.
             "generations": generations,
+            "max_run_seconds": max_run_seconds,
+            "finalization_reserve_seconds": finalization_reserve_seconds,
             "rung": dataset.get("rung", 1),
             "n_samples": dataset.get("n_samples", 8),
             "support_fraction": dataset.get("support_fraction", 0.8),

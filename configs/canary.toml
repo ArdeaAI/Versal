@@ -4,7 +4,7 @@
 [run]
 project = "versal"
 experiment = "orchestrated_overmind_canary"
-clearml = true
+clearml = false
 # Keep Rich's transient progress footer local. Python logs, metrics, and artifacts still report.
 clearml_capture_streams = false
 machine = "MonadMetal"
@@ -34,10 +34,11 @@ shuffle = true
 
 [orchestrator]
 tasks = 36
-# Search uses dense support feedback, admission respects task-level semantics, and reporting is held out.
-search_metric = "support_accuracy"
-accept_metric = "support_task_appropriate"
-report_metric = "query_task_appropriate"
+search_policy = "interleaved"
+# Contract-selected quality drives search and admission; reporting remains held out.
+search_metric = "support_quality"
+accept_metric = "support_quality"
+report_metric = "query_quality"
 blind_query = true
 accept_threshold = 0.95
 floor = 0.35
@@ -50,7 +51,7 @@ quick_eval_top_k = 5
 library_dir = "library"
 # Oversized tasks decompose first only when no configured native representation can fit safely.
 decompose_first_above = 2000000
-evolve = ["routed", "grammar", "field", "direct", "composition"]
+evolve = ["routed", "grammar", "spatial", "direct", "composition"]
 decompose = ["output_slices", "input_subsets", "time_windows", "spatial_patches"]
 output_slices_n_groups = 2
 output_slices_max_output_features = 1024
@@ -62,13 +63,13 @@ decompose_probe_generations = 6
 decompose_probe_seconds = 30
 decompose_leaf_cap = 64
 
-  # A support-perfect payload is a provisional solution until it can relearn from reduced support.
-  # The omitted support examples are the only validation labels; the real query remains blind.
+  # Complete Boolean domains receive exhaustive support verification; other tasks must relearn
+  # reduced support folds pooled across all support rows. The real query remains blind.
   [orchestrator.cross_validation]
   enabled = true
   max_folds = 5
   min_folds = 2
-  pass_fraction = 0.5
+  policy_version = 2
   reserve_fraction = 0.15
   reserve_min_seconds = 5
   reserve_max_seconds = 60
@@ -88,27 +89,37 @@ decompose_leaf_cap = 64
   [orchestrator.evolve_budget]
   routed = 0.15
   grammar = 0.15
-  field = 0.25
+  spatial = 0.25
   direct = 0.30
   composition = 0.15
 
-  [orchestrator.field]
-  train_sites = 4096
-  audit_sites = 16384
-  verify_top_k = 5
-  verify_chunk_size = 32768
+  # Sparse neuron recipes start with no hidden circuit and no repetition.
+  # Mutations discover circuits, bindings, repetition, specialization, and weight sharing.
+  [orchestrator.spatial]
+  chunk_size = 32768
+  max_expanded_edges = 1000000
+  max_activation_cells = 8000000
   pop_size = 64
   elitism = 2
   assess_workers = 0
 
-    [orchestrator.field.train]
+    [orchestrator.spatial.init]
+    kind = "spatial_minimal"
+
+    [orchestrator.spatial.crossover]
+    kind = "spatial"
+
+    [orchestrator.spatial.mutation]
+    operators = ["spatial_weights", "spatial_add_node", "spatial_connect", "spatial_bind", "spatial_repeat", "spatial_group", "spatial_split", "spatial_share", "spatial_prune", "mutate_activation", "mutate_aggregation", "spatial_reuse", "spatial_recurrent", "tweak_refine_steps"]
+
+    [orchestrator.spatial.train]
     kind = "gradient_scheduled"
     steps = 20
     lr = 0.01
     writeback = true
     weight_decay = 0.0001
 
-    [orchestrator.field.evaluate]
+    [orchestrator.spatial.evaluate]
     kind = "standard"
 
   # The router selects frozen library experts, then distills successful pathways into reusable compositions.
@@ -209,6 +220,7 @@ recurrent = true
 
 [evolution]
 loop = "hierarchical"
+assessment_batch_size = 4
 pop_size = 64
 elitism = 1
 
@@ -331,13 +343,16 @@ elitism = 1
     rate = 0.3
 
     [evolution.composition.mutation]
-    operators = ["add_module_node", "switch_ref", "add_comp_edge", "toggle_comp_edge", "perturb_glue"]
+    operators = ["add_module_node", "switch_ref", "add_comp_edge", "toggle_comp_edge", "perturb_glue", "remove_comp_edge", "remove_module_node", "bypass_module"]
     add_module_node_prob = 0.3
     switch_ref_prob = 0.12
     add_comp_edge_prob = 0.15
     toggle_comp_edge_prob = 0.05
     perturb_glue_prob = 0.6
     perturb_glue_sigma = 0.3
+    remove_comp_edge_prob = 0.1
+    remove_module_node_prob = 0.1
+    bypass_module_prob = 0.1
 
   # The shared module population absorbs reusable library structures and receives champion-only credit.
   [evolution.modules]
@@ -355,10 +370,10 @@ elitism = 1
 
 # Scalar fitness trains champions; the objective vector drives Pareto selection.
 [fitness]
-components = ["bounded_negative_support_loss", "support_accuracy", "weight_robustness", "hidden_penalty", "complexity_penalty"]
+components = ["bounded_negative_support_loss", "support_quality", "weight_robustness", "hidden_penalty", "complexity_penalty"]
 w_bounded_negative_support_loss = 2.0
-w_support_accuracy = 1.0
+w_support_quality = 1.0
 w_weight_robustness = 0.5
 w_hidden_penalty = 0.05
 w_complexity_penalty = 0.01
-objectives = ["support_accuracy", "novelty", "weight_robustness", "connection_cost"]
+objectives = ["support_quality", "novelty", "weight_robustness", "connection_cost"]

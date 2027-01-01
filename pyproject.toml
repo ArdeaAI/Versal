@@ -14,6 +14,7 @@ dependencies = [
     "huggingface-hub>=1.0",
     "matplotlib>=3.9",
     "networkx>=3.6",
+    "numpy>=2.0",
     "psutil>=6.0",
     "rich",
     "torch>=2.12.0",
@@ -33,6 +34,7 @@ ablation_suite = "versal.tools.ablation_suite:main"
 experiment_archive = "versal.tools.experiment_archive:main"
 router_migrate = "versal.tools.router_migrate:main"
 runtime_inventory = "versal.tools.runtime_inventory:main"
+xor_repro = "versal.tools.xor_repro:main"
 
 [build-system]
 requires = ["hatchling"]

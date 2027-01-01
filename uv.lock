@@ -88,51 +88,6 @@ wheels = [
 ]
 
 [[package]]
-name = "versal"
-version = "0.1.0"
-source = { editable = "." }
-dependencies = [
-    { name = "boto3" },
-    { name = "clearml" },
-    { name = "datasets" },
-    { name = "datashader" },
-    { name = "huggingface-hub" },
-    { name = "matplotlib" },
-    { name = "networkx" },
-    { name = "psutil" },
-    { name = "rich" },
-    { name = "torch" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-    { name = "ruff" },
-    { name = "ty" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "boto3" },
-    { name = "clearml", specifier = ">=1.16" },
-    { name = "datasets", specifier = ">=5.0.0" },
-    { name = "datashader", specifier = ">=0.19.1" },
-    { name = "huggingface-hub", specifier = ">=1.0" },
-    { name = "matplotlib", specifier = ">=3.9" },
-    { name = "networkx", specifier = ">=3.6" },
-    { name = "psutil", specifier = ">=6.0" },
-    { name = "rich" },
-    { name = "torch", specifier = ">=2.12.0" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest" },
-    { name = "ruff" },
-    { name = "ty" },
-]
-
-[[package]]
 name = "attrs"
 version = "26.1.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1503,6 +1458,53 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/53/0c/06f8b233b8fd13b9e5ee11424ef85419ba0d8ba0b3138bf360be2ff56953/urllib3-2.7.0.tar.gz", hash = "sha256:231e0ec3b63ceb14667c67be60f2f2c40a518cb38b03af60abc813da26505f4c", size = 433602, upload-time = "2026-05-07T16:13:18.596Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/7f/3e/5db95bcf282c52709639744ca2a8b149baccf648e39c8cc87553df9eae0c/urllib3-2.7.0-py3-none-any.whl", hash = "sha256:9fb4c81ebbb1ce9531cce37674bbc6f1360472bc18ca9a553ede278ef7276897", size = 131087, upload-time = "2026-05-07T16:13:17.151Z" },
+]
+
+[[package]]
+name = "versal"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "boto3" },
+    { name = "clearml" },
+    { name = "datasets" },
+    { name = "datashader" },
+    { name = "huggingface-hub" },
+    { name = "matplotlib" },
+    { name = "networkx" },
+    { name = "numpy" },
+    { name = "psutil" },
+    { name = "rich" },
+    { name = "torch" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+    { name = "ruff" },
+    { name = "ty" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "boto3" },
+    { name = "clearml", specifier = ">=1.16" },
+    { name = "datasets", specifier = ">=5.0.0" },
+    { name = "datashader", specifier = ">=0.19.1" },
+    { name = "huggingface-hub", specifier = ">=1.0" },
+    { name = "matplotlib", specifier = ">=3.9" },
+    { name = "networkx", specifier = ">=3.6" },
+    { name = "numpy", specifier = ">=2.0" },
+    { name = "psutil", specifier = ">=6.0" },
+    { name = "rich" },
+    { name = "torch", specifier = ">=2.12.0" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "pytest" },
+    { name = "ruff" },
+    { name = "ty" },
 ]
 
 [[package]]

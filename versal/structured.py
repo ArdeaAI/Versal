@@ -9,7 +9,7 @@ Query shapes are used only as labels during reporting, never to choose the progr
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import product
 from typing import TYPE_CHECKING
 
@@ -184,7 +184,7 @@ class StructuredGridEncoded:
 
     def without_query(self) -> "StructuredGridEncoded":
         return StructuredGridEncoded(
-            base=EncodedTask(self.base.support_input, self.base.support_target, None, None),
+            base=replace(self.base, query_input=None, query_target=None),
             support_input_shapes=self.support_input_shapes,
             support_output_shapes=self.support_output_shapes,
             query_input_shapes=(),
@@ -291,8 +291,10 @@ def encode_structured_grid(task: Task, encoder: Level0Encoder, *, include_query:
     if include_query and task.query:
         query_input, query_input_coverage = _encode_inputs(query_input_fields, input_canvas, input_descriptor)
         query_target = _encode_targets(query_output_fields, output_canvas, output_descriptor)
+    from versal.scoring import with_shapes
+
     return StructuredGridEncoded(
-        base=EncodedTask(support_input, support_target, query_input, query_target),
+        base=with_shapes(EncodedTask(support_input, support_target, query_input, query_target), input_canvas, output_canvas),
         support_input_shapes=support_inputs,
         support_output_shapes=support_outputs,
         query_input_shapes=query_inputs,
@@ -365,13 +367,26 @@ def _baseline_metrics(
     complete = coverage >= 1.0
     constant_exact &= complete
     copy_exact &= complete
+    support_inputs, input_descriptor = encoded.support_input
+    descriptor = encoded.support_target[2]
+    compatible_copy = input_descriptor == descriptor and encoded.support_input_shapes == encoded.support_output_shapes
+    support_constant = _example_exact(torch.full_like(support_target, constant_value), support_target, support_mask)
+    support_constant &= torch.tensor([shape == support_modal_shape for shape in encoded.support_output_shapes], device=support_constant.device)
+    selected_copy = False
+    if compatible_copy and support_inputs.shape == support_target.shape:
+        support_copy = _example_exact(support_inputs.round().long(), support_target, support_mask)
+        selected_copy = bool(support_copy.sum() > support_constant.sum())
+    selected_accuracy = copy_accuracy if selected_copy else constant_accuracy
+    selected_exact = float((copy_exact if selected_copy else constant_exact).float().mean())
     return {
+        f"{split}_baseline_kind": float(selected_copy),
+        f"{split}_baseline_quality": selected_exact,
         f"{split}_constant_accuracy": constant_accuracy,
         f"{split}_copy_accuracy": copy_accuracy,
-        f"{split}_baseline_accuracy": max(constant_accuracy, copy_accuracy),
+        f"{split}_baseline_accuracy": selected_accuracy,
         f"{split}_constant_exact": float(constant_exact.float().mean()),
         f"{split}_copy_exact": float(copy_exact.float().mean()),
-        f"{split}_baseline_exact": max(float(constant_exact.float().mean()), float(copy_exact.float().mean())),
+        f"{split}_baseline_exact": selected_exact,
     }
 
 
@@ -425,7 +440,13 @@ def _structured_split(
     mean_coverage = float(coverage.mean()) if coverage.numel() else 0.0
     mean_input_coverage = sum(input_coverage) / len(input_coverage) if input_coverage else 0.0
     full_accuracy = accuracy * mean_coverage
+    from versal.scoring import ScoreContext
+
+    quality = ScoreContext.fit(encoded).metrics(raw, target, mask, x, split=split, exact=exact)
+    quality[f"{split}_score_stat_baseline_exact"] = baselines[f"{split}_baseline_exact"] * float(exact.numel())
+    quality[f"{split}_score_stat_baseline_correct"] = baselines[f"{split}_baseline_accuracy"] * valid_cells
     return {
+        **quality,
         f"{split}_accuracy": full_accuracy,
         f"{split}_covered_accuracy": accuracy,
         f"{split}_coverage": mean_coverage,
@@ -441,7 +462,7 @@ def _structured_split(
         f"{split}_exact_examples": float(exact.sum()),
         f"{split}_total_examples": float(exact.numel()),
         **baselines,
-        f"{split}_gain_over_baseline": full_accuracy - baselines[f"{split}_baseline_accuracy"],
+        f"{split}_gain_over_baseline": quality[f"{split}_quality"] - baselines[f"{split}_baseline_quality"],
     }
 
 

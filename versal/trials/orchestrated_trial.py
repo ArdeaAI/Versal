@@ -11,6 +11,7 @@ import datetime
 import fnmatch
 import hashlib
 import json
+import logging
 import os
 import random
 import shutil
@@ -39,10 +40,11 @@ from versal.orchestrator import Orchestrator, Solution, attempts_from_dicts, att
 from versal.reporting import write_run_report
 from versal.utils.device import capture_hardware_profile
 from versal.utils.files import file_sha256
+from versal.utils.lifecycle import Lifecycle
 from versal.utils.logging import Logger
 from versal.utils.proctor import Proctor
 from versal.utils.runtime_display import RuntimeDisplay
-from versal.utils.shutdown import EscapeShutdown
+from versal.utils.shutdown import EscapeShutdown, ForcedShutdown, active_shutdown
 from versal.utils.status import BOARD
 
 logger = Logger.get_logger()
@@ -64,10 +66,12 @@ class OrchestratedTrial(Proctor):
         # Resume state is persisted every `checkpoint_every` tasks (default 1 = bit-stable resume);
         # the per-task run_summary record is always written regardless of this cadence.
         self.checkpoint_every = max(1, int(table.get("checkpoint_every", 1)))
+        self.pending_task: dict[str, int] | None = None
         self.task_records: list[dict[str, Any]] = []
         self.interruptions: list[dict[str, Any]] = []
-        self.display = RuntimeDisplay(console)
-        self.shutdown = EscapeShutdown(lambda: BOARD.event("Escape pressed · stopping at the next safe boundary and writing final reports"))
+        self.display = RuntimeDisplay(console, verbose=logger.isEnabledFor(logging.INFO))
+        self._owns_shutdown = active_shutdown() is None
+        self.shutdown = active_shutdown() or EscapeShutdown(lambda: BOARD.event("Stop requested · saving at the next safe boundary · Ctrl-C again forces exit"))
         # Pool discovery is intentionally deferred until ``run``.  A Hub/network/Parquet failure
         # must happen only after the run directory and its first durable summary exist, and the
         # constructor must never materialize hundreds of gigabytes before ClearML starts the run.
@@ -103,6 +107,17 @@ class OrchestratedTrial(Proctor):
         self.hardware_profile = capture_hardware_profile().to_dict()
 
     def run(self) -> dict[str, Any]:
+        from versal.utils.run_budget import RunBudget
+
+        self.run_budget = RunBudget(float(self.config.get("max_run_seconds", 0)), float(self.config.get("finalization_reserve_seconds", 0)), self.shutdown.request)
+        self.run_budget.start()
+        self.loop.evolver.deadline = self.run_budget.deadline
+        try:
+            return self._run()
+        finally:
+            self.run_budget.close()
+
+    def _run(self) -> dict[str, Any]:
         run_started = time.perf_counter()
         if self.resume_dir:
             self.run_dir = Path(self.resume_dir)
@@ -137,6 +152,9 @@ class OrchestratedTrial(Proctor):
             self._load_task_pool()
             self._capture_or_load_run_manifest()
             orchestrator = Orchestrator(self.config, self.loop, self.library, state, proctor=self, shutdown_requested=lambda: self.shutdown.requested)
+            restored_search = getattr(self, "_restored_search_state", None)
+            if orchestrator.search is not None and restored_search is not None:
+                orchestrator.search.load_state_dict(restored_search)
             orchestrator.attempts = attempts
             if counters:
                 orchestrator.counters = {**orchestrator.counters, **counters}  # old checkpoints lack newer counters
@@ -145,7 +163,11 @@ class OrchestratedTrial(Proctor):
             while task_cursor < self.tasks_to_run:
                 if self.shutdown.requested:
                     break
-                index = self.scheduler.next_index(self.pool, state.rng)
+                if self.pending_task is not None:
+                    index = self.pending_task["index"]
+                    self.pending_task = None
+                else:
+                    index = self.scheduler.next_index(self.pool, state.rng)
                 entry = self.pool[index]
                 active_entry = entry
                 self.display.task_started(task_cursor + 1, self.tasks_to_run, entry.rung, entry.name)
@@ -163,19 +185,42 @@ class OrchestratedTrial(Proctor):
                     state.generation += isolated_generations
                     module_pool_sizes = {}
                 task_seconds = time.perf_counter() - task_started
+                if self.run_budget.poll() and solution is None:
+                    self.pending_task = {"index": index, "cursor": task_cursor}
                 task_cursor += 1
-                orchestrator.finish_root_task(attempt)
-                self.library.flush_stats()  # deferred bump_stats writes land at the task boundary
+                lifecycle = getattr(orchestrator, "lifecycle", None) or Lifecycle()
+                if isolated is not None and attempt is not None:
+                    lifecycle.seconds.update(attempt.lifecycle_seconds)
+                lifecycle.seconds["task_load"] = task_load_seconds
+                with lifecycle.measure("cleanup"):
+                    orchestrator.finish_root_task(attempt)
+                    self.library.flush_stats()  # deferred bump_stats writes land at the task boundary
                 new_library_keys = [key for key in self.library.keys() if key not in library_keys_before]
-                if hasattr(self.scheduler, "observe"):  # feedback-driven schedulers (regret); others untouched
+                if self.pending_task is None and hasattr(self.scheduler, "observe"):  # incomplete work is not scheduler feedback
                     self.scheduler.observe(entry.rung, attempt.metric if attempt is not None else 0.0, solution is not None)
                 self._log_task(orchestrator, state, task_cursor, task_seconds, module_pool_sizes)
                 # Durable record EVERY task, regardless of admission: a run is now measurable and
                 # resumable even when nothing new is shelved (the empty-run-dir bug is gone).
                 self._record_task(entry, attempt, new_library_keys, len(self.library), module_pool_sizes, task_load_seconds=task_load_seconds)
+                self.task_records[-1]["completion_status"] = "pending" if self.pending_task is not None else "completed"
                 # The one-task materializer may retain this task for an immediate repeat.  The run
                 # loop must not retain a second reference while the next payload is being decoded.
                 task_value = None
+                self._write_run_summary(orchestrator, state, task_cursor, status="running")
+                with lifecycle.measure("checkpoint_save"):
+                    if new_library_keys:
+                        self._checkpoint(orchestrator, state, task_cursor, new_library_keys, solution, artifact_index=len(self.task_records))
+                    if self.archive_manager is not None and self.archive_manager.due(task_cursor):
+                        self._archive_boundary(orchestrator, state, task_cursor)
+                    elif task_cursor % self.checkpoint_every == 0:
+                        self._persist_resume_state(orchestrator, state, task_cursor)
+                total_seconds = time.perf_counter() - task_started
+                lifecycle.seconds["orchestration"] = lifecycle.seconds.get("orchestration", 0.0) + max(0.0, total_seconds - sum(lifecycle.seconds.values()))
+                if attempt is not None:
+                    attempt.seconds = total_seconds
+                    attempt.lifecycle_seconds = dict(lifecycle.seconds)
+                self.task_records[-1].update(seconds=total_seconds, lifecycle_seconds=dict(lifecycle.seconds))
+                self._write_run_summary(orchestrator, state, task_cursor, status="running")
                 self.display.task_finished(
                     task_cursor,
                     self.tasks_to_run,
@@ -183,21 +228,21 @@ class OrchestratedTrial(Proctor):
                     entry.name,
                     attempt,
                     solved=solution is not None,
-                    task_seconds=task_seconds,
+                    task_seconds=total_seconds,
                     new_library_keys=new_library_keys,
                     library_size=len(self.library),
                 )
                 active_entry = None
                 active_task_started = None
-                self._write_run_summary(orchestrator, state, task_cursor, status="running")
-                if new_library_keys:
-                    self._checkpoint(orchestrator, state, task_cursor, new_library_keys, solution)
-                if self.archive_manager is not None and self.archive_manager.due(task_cursor):
-                    self._archive_boundary(orchestrator, state, task_cursor)
-                elif task_cursor % self.checkpoint_every == 0:
-                    self._persist_resume_state(orchestrator, state, task_cursor)
                 if self.shutdown.requested:
                     break
+        except ForcedShutdown:
+            self.shutdown.restore_terminal()
+            self.display.close()
+            self._release_experiment_lock()
+            if self._owns_shutdown:
+                self.shutdown.stop()
+            raise
         except BaseException as error:  # record the failure, then re-raise: no more silent empty runs
             try:
                 if active_entry is not None and active_task_started is not None:
@@ -210,7 +255,7 @@ class OrchestratedTrial(Proctor):
                         active_stage=self.display.active_stage,
                         elapsed=elapsed,
                     )
-                self.shutdown.stop()  # restore terminal input before releasing Rich or printing a traceback
+                self.shutdown.restore_terminal()
                 self.display.close()
                 task_value = None
                 if orchestrator is not None:
@@ -227,11 +272,15 @@ class OrchestratedTrial(Proctor):
                 self._archive_boundary(orchestrator, state, task_cursor, status=f"crashed-{type(error).__name__}", force=True, best_effort=True)
             finally:
                 self._release_experiment_lock()
+                if self._owns_shutdown:
+                    self.shutdown.stop()
             raise
 
         try:
+            cleanup_started = time.perf_counter()
+            self.run_budget.poll()
             gracefully_stopped = self.shutdown.requested
-            self.shutdown.stop()
+            self.shutdown.restore_terminal()
             self.display.close()
             task_value = None
             try:
@@ -244,16 +293,22 @@ class OrchestratedTrial(Proctor):
             self._persist_resume_state(orchestrator, state, task_cursor)
             if self.gc_enabled and not self.fresh_per_task:
                 self._run_gc(state)
-            final_status = "stopped" if gracefully_stopped else "done"
+            self.cleanup_seconds = time.perf_counter() - cleanup_started
+            final_status = "time_limit" if self.run_budget.time_limit else "stopped" if gracefully_stopped or self.shutdown.requested else "done"
             self._write_run_summary(orchestrator, state, task_cursor, status=final_status)
             self._publish_final_archive(orchestrator, state, task_cursor, status=final_status)
+            self.cleanup_seconds = time.perf_counter() - cleanup_started
+            self._write_run_summary(orchestrator, state, task_cursor, status=final_status)
             self.results = {
                 "status": final_status,
                 "tasks_attempted": task_cursor,
                 "library_size": len(self.library),
                 "counters": dict(orchestrator.counters),
                 "module_pool": len(state.modules),
-                "generations_run": state.generation,
+                "generations_run": sum(
+                    sum(int(work.get("generations", 0)) for work in record.get("strategy_work", {}).values()) if record.get("strategy_work") else int(record.get("generations", 0))
+                    for record in self.task_records
+                ),
                 "run_dir": str(self.run_dir),
             }
             self.display.run_finished(self.task_records, seconds=time.perf_counter() - run_started, library_size=len(self.library), status=final_status)
@@ -261,6 +316,8 @@ class OrchestratedTrial(Proctor):
             return self.results
         finally:
             self._release_experiment_lock()
+            if self._owns_shutdown:
+                self.shutdown.stop()
 
     def _release_experiment_lock(self) -> None:
         lock = getattr(self, "experiment_lock", None)
@@ -635,11 +692,22 @@ class OrchestratedTrial(Proctor):
         if directory is None:
             raise FileNotFoundError(f"no checkpoint found under {self.run_dir}")
         data = checkpoint.read_checkpoint(directory)
+        self.pending_task = data.get("pending_task")
+        self._restored_search_state = data.get("search_state")
+        if "torch_rng" in data:
+            from versal.strategy_sessions import restore_torch_rng
+
+            restore_torch_rng(data["torch_rng"])
         rng = checkpoint.deserialize_rng(data["rng"])
         state = state_from_dict(data["loop_state"], rng)
         self.scheduler.load_state_dict(data["schedule"])
         cast(Any, self.loop.evolver.speciate).load_state_dict(data["speciation"])
-        return state, int(data["task_cursor"]), attempts_from_dicts(data["attempts"]), {k: int(v) for k, v in data["counters"].items()}
+        return (
+            state,
+            int(self.pending_task["cursor"] if self.pending_task is not None else data["task_cursor"]),
+            attempts_from_dicts(data["attempts"]),
+            {k: int(v) for k, v in data["counters"].items()},
+        )
 
     def _load_prior_records(self) -> list[dict[str, Any]]:
         """On resume, recover the per-task records already written so run_summary.json stays
@@ -747,6 +815,9 @@ class OrchestratedTrial(Proctor):
             record["resource_metrics"] = dict(attempt.resource_metrics)
         if attempt is not None and getattr(attempt, "strategy_metrics", None):
             record["strategy_metrics"] = dict(attempt.strategy_metrics)
+        if attempt is not None and (getattr(attempt, "validation_status", "not_run") != "not_run" or getattr(attempt, "validation_metrics", None)):
+            record["validation_status"] = attempt.validation_status
+            record["validation_metrics"] = dict(attempt.validation_metrics)
         if attempt is not None and getattr(attempt, "diagnostic_observation", None):
             record["diagnostic_observation"] = dict(attempt.diagnostic_observation)
         if attempt is not None and (
@@ -765,6 +836,29 @@ class OrchestratedTrial(Proctor):
             )
         if module_pool_sizes:
             record["module_pool"] = dict(module_pool_sizes)
+        if attempt is not None:
+            for name in (
+                "candidate_id",
+                "reported_candidate_id",
+                "acceptance_reason",
+                "acceptance_scope",
+                "observed_labels",
+                "termination_reason",
+                "executable_status",
+                "distillation_status",
+                "acceptance_value",
+                "acceptance_threshold",
+                "selected_support_accuracy",
+                "phase",
+                "strategy_work",
+                "strategy_status",
+                "strategy_evidence",
+                "quality",
+                "lifecycle_seconds",
+            ):
+                value = getattr(attempt, name, None)
+                if value is not None and value != {}:
+                    record[name] = value
         self.task_records.append(record)
 
     def _write_run_summary(self, orchestrator: Orchestrator | None, state: HierarchicalState, task_cursor: int, *, status: str) -> None:
@@ -779,7 +873,26 @@ class OrchestratedTrial(Proctor):
             repeated_attempts += int(bool(record.get("is_repeat")) if "is_repeat" in record else identity in seen_tasks)
             seen_tasks.add(identity)
         unique_tasks_attempted = len(seen_tasks)
+        from versal.objectives import LearningPolicy
+        from versal.scoring import policy_versions
+
+        shared_rounds = sum(
+            sum(int(work.get("generations", 0)) for work in record["strategy_work"].values()) if record.get("strategy_work") else int(record.get("generations", 0))
+            for record in self.task_records
+        )
         summary = {
+            "schema_version": 3,
+            "shared_generations": shared_rounds,
+            "composition_generations": state.generation,
+            "policy_versions": dict(orchestrator.policy_versions) if orchestrator is not None else policy_versions(LearningPolicy.from_table(self.config.get("orchestrator", {}))),
+            "pending_task": self.pending_task,
+            "run_budget": {
+                "max_seconds": self.config.get("max_run_seconds", 0),
+                "finalization_reserve_seconds": self.config.get("finalization_reserve_seconds", 0),
+                "cleanup_seconds": getattr(self, "cleanup_seconds", 0.0),
+                "elapsed_seconds": time.perf_counter() - self.run_budget.started if hasattr(self, "run_budget") else 0.0,
+                "scope": "invocation",
+            },
             "run_dir": str(self.run_dir),
             "status": status,
             "config_path": self.config.get("config_path", ""),
@@ -789,13 +902,16 @@ class OrchestratedTrial(Proctor):
             "seed": int(self.config.get("seed", 0)),
             "library_dir": str(self.library.root),
             "rungs": self.rungs,
-            "tasks_attempted": task_cursor,
+            "tasks_attempted": len(self.task_records),
+            "tasks_completed": sum(row.get("completion_status") != "pending" for row in self.task_records),
+            "tasks_pending": int(self.pending_task is not None),
+            "query_evaluated": sum(row.get("query_status") == "evaluated" for row in self.task_records),
             "tasks_to_run": self.tasks_to_run,
             "library_size": len(self.library),
             "library_keys": self.library.keys(),
             "counters": dict(orchestrator.counters) if orchestrator is not None else {},
             "outcomes": dict(outcomes),
-            "generations_run": state.generation,
+            "generations_run": shared_rounds,
             "skipped_rungs": [{"rung": s.rung, "error_type": s.error_type, "message": s.message} for s in self.skipped_rungs],
             "tasks": self.task_records,
             "interruptions": list(getattr(self, "interruptions", [])),
@@ -893,12 +1009,14 @@ class OrchestratedTrial(Proctor):
             self.run_dir,
             checkpoint.build_orchestrated_payload(
                 task_cursor=task_cursor,
+                pending_task=self.pending_task,
                 rng=state.rng,
                 scheduler=self.scheduler,
                 speciator=self.loop.evolver.speciate,
                 loop_state=state_to_dict(state),
                 attempts=attempts_to_dicts(orchestrator.attempts),
                 counters=orchestrator.counters,
+                search_state=orchestrator.search.state_dict() if orchestrator.search is not None else None,
             ),
         )
 
@@ -963,8 +1081,10 @@ class OrchestratedTrial(Proctor):
         self.log_scalar("Resources", "main_rss_gb", psutil.Process().memory_info().rss / 1e9, task_cursor)
         self.log_hardware_stats(task_cursor)
 
-    def _checkpoint(self, orchestrator: Orchestrator, state: HierarchicalState, task_cursor: int, new_library_keys: list[str], solution: Solution | None) -> None:
-        directory = self.run_dir / f"task_{task_cursor:04d}"
+    def _checkpoint(
+        self, orchestrator: Orchestrator, state: HierarchicalState, task_cursor: int, new_library_keys: list[str], solution: Solution | None, *, artifact_index: int | None = None
+    ) -> None:
+        directory = self.run_dir / f"task_{task_cursor if artifact_index is None else artifact_index:04d}"
         directory.mkdir(parents=True, exist_ok=True)
         net_key = self._net_artifact_key(new_library_keys, solution.key if solution is not None else None)
         results.write_stats(directory, self._stats(orchestrator, state, task_cursor, new_library_keys, net_key))
@@ -973,19 +1093,27 @@ class OrchestratedTrial(Proctor):
             directory,
             checkpoint.build_orchestrated_payload(
                 task_cursor=task_cursor,
+                pending_task=self.pending_task,
                 rng=state.rng,
                 scheduler=self.scheduler,
                 speciator=self.loop.evolver.speciate,
                 loop_state=state_to_dict(state),
                 attempts=attempts_to_dicts(orchestrator.attempts),
                 counters=orchestrator.counters,
+                search_state=orchestrator.search.state_dict() if orchestrator.search is not None else None,
             ),
         )
         # Snapshot the history: the async render thread must never read a list the next task mutates.
         rendering.submit_render(results.render_speciation, directory, [dict(row) for row in state.module_species_history], title=f"module species through task {task_cursor}")
         if self.task:
             rendering.flush_renders()  # artifacts upload only finished files
-            for name in ("stats.json", "checkpoint.json", "speciation.png", "net.png"):
+            names = ["stats.json", "checkpoint.json", "speciation.png", "net.png"]
+            checkpoint_path = directory / "checkpoint.json"
+            if checkpoint_path.exists():
+                typed_state = json.loads(checkpoint_path.read_text()).get("typed_state")
+                if typed_state is not None:
+                    names.append(typed_state["file"])
+            for name in names:
                 path = directory / name
                 if path.exists():
                     self.save_artifact(f"task{task_cursor:04d}_{name}", str(path))

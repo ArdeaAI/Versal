@@ -1,5 +1,6 @@
 """Regressions for canary-driven reporting, compact ports, handoff, and persistence."""
 
+import csv
 import json
 import random
 import shutil
@@ -84,7 +85,9 @@ def test_report_preserves_missing_vs_zero_and_future_wrapper(tmp_path: Path) -> 
     assert report["provenance"]["dataset"]["revision"] == "a" * 40
     assert any(item["path"] == "task_pool.json" for item in report["provenance"]["files"])
     assert report["resources"]["dataset"]["pool_load_seconds"] == 1.5
-    assert "N/A" not in (run / "rung_summary.csv").read_text().splitlines()[1]  # rung aggregate has a valid zero
+    row = next(csv.DictReader((run / "rung_summary.csv").read_text().splitlines()))
+    assert row["highest_held_out_accuracy"] == row["mean_held_out_accuracy"] == "0.0000"
+    assert row["quality_mean"] == "N/A"  # missing contract quality must not inherit raw accuracy
 
 
 def test_report_separates_selected_and_held_out_paths_and_revisits(tmp_path: Path) -> None:

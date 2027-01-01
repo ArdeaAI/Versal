@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Callable
 
 import torch
 
-from versal.dataset.icarus import EncodedTask, as_logits, loss_fn, target_positions
+from versal.dataset.icarus import EncodedTask, as_logits, target_positions
 from versal.evaluation import support_loss, support_loss_deep
 from versal.evolution.genome import Genome
 from versal.evolution.registry import Registry
@@ -46,6 +46,25 @@ last_batch_stats: dict[str, float] = {}
 
 def _trainable_parameters(module: torch.nn.Module) -> list[torch.nn.Parameter]:
     return [parameter for parameter in module.parameters() if parameter.requires_grad]
+
+
+def _backward_support(module: torch.nn.Module, encoded: EncodedTask, deadline: float | None) -> bool:
+    """
+    Accumulate a complete support gradient without retaining every microbatch graph.
+    """
+    batches = getattr(module, "training_loss_batches", None)
+    losses = batches(encoded) if batches is not None else [support_loss(module, encoded)]
+    any_gradient = False
+    try:
+        for loss in losses:
+            if expired(deadline) or not bool(torch.isfinite(loss)):
+                return False
+            if loss.requires_grad:
+                loss.backward()
+                any_gradient = True
+    except TimeoutError:
+        return False
+    return any_gradient and not expired(deadline)
 
 
 @TRAIN.register("none")
@@ -70,6 +89,7 @@ def gradient(
     # weight_decay (L2) regularizes the fit: it shrinks weights, which narrows the support->query
     # generalization gap on tasks that can generalize (and is harmless when set to 0).
     parameters = _trainable_parameters(module)
+    module.optimizer_steps = 0
     if steps <= 0 or not module.has_edges or not parameters:
         return genome, module
     optimizer = torch.optim.Adam(parameters, lr=lr, weight_decay=weight_decay)
@@ -77,15 +97,11 @@ def gradient(
         if expired(deadline):
             break
         optimizer.zero_grad()
-        loss = support_loss(module, encoded)
-        # Stop on no-grad (frozen params) OR a non-finite loss: Adam does not filter NaN/Inf grads,
-        # so stepping on them would silently corrupt every weight in the candidate.
-        if expired(deadline) or not loss.requires_grad or not torch.isfinite(loss):
-            break
-        loss.backward()
-        if expired(deadline):
+        if not _backward_support(module, encoded, deadline):
+            optimizer.zero_grad()
             break
         optimizer.step()
+        module.optimizer_steps += 1
     if writeback:
         genome = _writeback(genome, module)
     if score_candidates:  # NeST/GradMax growth hints from the trained weights (one extra backward)
@@ -130,6 +146,7 @@ def gradient_scheduled(
     # (fixed lr) to 0.92+ (scheduled) query, showing that trainability—not structure search—was
     # the binding constraint. rng-free like every train op (the batching contract).
     parameters = _trainable_parameters(module)
+    module.optimizer_steps = 0
     if steps <= 0 or not module.has_edges or not parameters:
         return genome, module
     optimizer = torch.optim.Adam(parameters, lr=lr, weight_decay=weight_decay)
@@ -139,13 +156,11 @@ def gradient_scheduled(
         for group in optimizer.param_groups:
             group["lr"] = step_lr
         optimizer.zero_grad()
-        loss = support_loss(module, encoded)
-        if expired(deadline) or not loss.requires_grad or not torch.isfinite(loss):
-            break
-        loss.backward()
-        if expired(deadline):
+        if not _backward_support(module, encoded, deadline):
+            optimizer.zero_grad()
             break
         optimizer.step()
+        module.optimizer_steps += 1
     if writeback:
         genome = _writeback(genome, module)
     if score_candidates:
@@ -181,6 +196,7 @@ def gradient_refine(
     if not hasattr(module, "refine_trace"):
         return gradient(genome, module, encoded, rng=rng, steps=steps, lr=lr, writeback=writeback, weight_decay=weight_decay, score_candidates=score_candidates, deadline=deadline)
     parameters = _trainable_parameters(module)
+    module.optimizer_steps = 0
     if steps <= 0 or not module.has_edges or not parameters:
         return genome, module
     optimizer = torch.optim.Adam(parameters, lr=lr, weight_decay=weight_decay)
@@ -203,6 +219,7 @@ def gradient_refine(
         if expired(deadline):
             break
         optimizer.step()
+        module.optimizer_steps += 1
     if writeback:
         genome = _writeback(genome, module)
     return genome, module
@@ -484,6 +501,7 @@ def _gradient_batched_impl(
             nets = [net for index in indices if (net := cores[index][0]) is not None]
             batched = BatchedGraphNet(nets, device=resolved)
             population = len(nets)
+            steps_run = 0
             if batched.mask.any():
                 # Both knobs default OFF: fused Adam is cuda-only and not bit-equal to the unfused
                 # step; torch.compile recompiles as the population shape churns generation to
@@ -507,14 +525,19 @@ def _gradient_batched_impl(
                     raw = as_logits(folded, descriptor, target_positions(target_device))
                     # The P multiplier turns the folded MEAN into the SUM of per-candidate losses:
                     # each candidate's gradient and Adam update match its sequential computation.
-                    loss = population * loss_fn(raw, target_repeated, descriptor, mask_repeated)
+                    from versal.objectives import objective_loss
+
+                    loss = population * objective_loss(encoded, raw, target_repeated, mask_repeated)
                     if expired(deadline) or not loss.requires_grad or not torch.isfinite(loss):
                         break
                     loss.backward()
                     if expired(deadline):
                         break
                     optimizer.step()
+                    steps_run += 1
                 batched.unstack_into(nets)
+            for index in indices:
+                modules[index].optimizer_steps = steps_run
             return float(batched.n_max), batched.pad_efficiency()
 
         size = microbatch_size or max(len(batch_indices), 1)
@@ -569,6 +592,9 @@ def _gradient_batched_impl(
 
 def _writeback(genome: Genome, module: SubstrateModule) -> Genome:
     """Copy the module's tuned weights back onto the matching enabled connection genes."""
+    writer = getattr(module, "writeback", None)
+    if writer is not None:
+        return writer(genome)
     tuned = module.export_weights()
     child = genome.clone()
     child.connections = [

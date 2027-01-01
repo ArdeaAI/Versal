@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from versal.dataset.icarus import Task
+from versal.evaluation_evidence import fitness_order
 from versal.evolution.evolver import Assessed, Evolver
 from versal.evolution.genome import Genome, InnovationTracker, genome_from_dict, genome_to_dict
 from versal.evolution.loop import CompTaskSpec
@@ -148,7 +149,7 @@ class FieldStrategy:
 
         def verify_front() -> bool:
             nonlocal best_full
-            ranked = sorted(state.population, key=lambda item: item.fitness, reverse=True)[: self.verify_top_k]
+            ranked = sorted(state.population, key=fitness_order, reverse=True)[: self.verify_top_k]
             for member in ranked:
                 if runtime.should_stop() and best_full is not None:
                     return False
@@ -175,7 +176,7 @@ class FieldStrategy:
 
         for generation in range(budget):
             generations = generation + 1
-            generation_best = max(state.population, key=lambda item: item.fitness)
+            generation_best = max(state.population, key=fitness_order)
             if runtime.on_generation is not None:
                 runtime.on_generation(self.name, generation, generation_best, sum(item.fitness for item in state.population) / len(state.population))
             runtime.state.generation += 1
@@ -188,7 +189,7 @@ class FieldStrategy:
             verify_front()
         if self.blind_query and (runtime.should_stop() or best_full is None):
             metrics = preflight.decision.metrics("field_resource") if preflight.decision is not None else {}
-            best_sampled = max(state.population, key=lambda item: item.fitness)
+            best_sampled = max(state.population, key=fitness_order)
             return StrategyResult(
                 strategy=self.name,
                 metric=runtime.metric_of(best_sampled),

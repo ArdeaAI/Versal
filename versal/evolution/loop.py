@@ -21,6 +21,7 @@ from typing import Any, Callable, cast
 
 from versal.dataset.icarus import Level0Encoder
 from versal.evaluation import evaluate
+from versal.evaluation_evidence import evaluation_valid, fitness_order
 from versal.evolution.composition import (
     AssemblyContext,
     CompMutationContext,
@@ -34,7 +35,7 @@ from versal.evolution.composition import (
     minimal_composition,
     writeback_composition,
 )
-from versal.evolution.evolver import AdapterRef, Evolver, _resolve_adapter, get_shared_pool, get_worker_library
+from versal.evolution.evolver import AdapterRef, Evolver, _resolve_adapter, get_shared_pool, get_worker_library, map_pool
 from versal.evolution.fitness import stamp_complexity_metrics
 from versal.evolution.genome import Genome, InnovationTracker, genome_from_dict, genome_to_dict, make_acyclic
 from versal.evolution.mutation import MutationContext
@@ -155,25 +156,32 @@ def assess_composition_pure(
         net = assemble(comp, ctx, spec.n_inputs)
     except CompositionAssemblyError as error:
         logger.debug("composition floored at assembly: %s", error)
-        return AssessedComposition(comp=comp, metrics={}, fitness=FLOOR_FITNESS, net=None)
+        return AssessedComposition(comp=comp, metrics={"decode_failed": 1.0}, fitness=FLOOR_FITNESS, net=None)
     if train:
         # writeback=False: the op returns the SAME comp/net; glue lands on the comp genes here and
         # module weights flow via the champion policy (in _module_writeback), not the flat writeback.
         comp, net = cast(tuple[CompositionGenome, ComposedNet], train_op(comp, net, spec.encoded, rng=rng, writeback=False, deadline=deadline))
         comp = writeback_composition(comp, net)
     metrics = evaluate_op(comp, net, _CompositionEvalAdapter(spec))
+    metrics["training_optimizer_steps"] = float(getattr(net, "optimizer_steps", 0))
     stamp_complexity_metrics(comp, metrics, library)
     if library is not None:
-        from versal.library import MODULE, expanded_payload_complexity
+        from versal.library import MODULE, expanded_payload_complexity, payload_parameter_count
 
         live_cost = 0
+        seen_refs = set()
         for node_id in comp.module_ids:
             reference = comp.nodes[node_id].ref
             if not reference.startswith("live:"):
                 continue
             genome = species_champions.get(int(reference.removeprefix("live:")))
             if genome is not None:
-                live_cost += expanded_payload_complexity(MODULE, genome_to_dict(genome), library)
+                payload = genome_to_dict(genome)
+                live_cost += expanded_payload_complexity(MODULE, payload, library)
+                metrics["legacy_expanded_complexity"] += expanded_payload_complexity(MODULE, payload, library, legacy=True)
+                if reference not in seen_refs:
+                    metrics["unique_parameters"] += payload_parameter_count(MODULE, payload, library)
+                    seen_refs.add(reference)
         metrics["expanded_complexity"] += float(live_cost)
     return AssessedComposition(comp=comp, metrics=metrics, fitness=fitness(comp, metrics), net=net)
 
@@ -271,6 +279,9 @@ class HierarchicalLoop:
     library: ModuleLibrary | None = None
     # Set only around post-solve composition refinement.
     topology_tabu: Any | None = None
+    work_resource_refusals: int = 0
+    work_evaluations: int = 0
+    work_optimizer_steps: int = 0
 
     def attach_library(self, library: ModuleLibrary | None) -> None:
         self.library = library
@@ -296,6 +307,17 @@ class HierarchicalLoop:
             concurrent_trainers=concurrent_trainers,
         )
 
+    def allow_composition_glue(self, values: int) -> bool:
+        """
+        Check cancellation and candidate allocation before creating parameter buffers.
+        """
+        if self.evolver.deadline_exceeded is not None and self.evolver.deadline_exceeded():
+            return False
+        accepted = self.assess_glue_resources(values, stage="composition_candidate", population_multiplicity=self.comp_pop_size).accepted
+        if not accepted:
+            self.work_resource_refusals += 1
+        return accepted
+
     # state
 
     def fresh_state(self, rng: random.Random) -> HierarchicalState:
@@ -313,7 +335,10 @@ class HierarchicalLoop:
                 if "field_template" not in entry.payload and self.library.reference_subtree_depth(entry.key) <= self.max_inline_depth
             ][:wanted]
             for index, entry in enumerate(entries):
-                genomes[index] = graft(entry, tracker)
+                try:
+                    genomes[index] = graft(entry, tracker)
+                except ValueError:
+                    continue  # oversized recipes remain available as compact references
         modules = [LiveModule(genome=genome) for genome in genomes]
         state = HierarchicalState(modules=modules, module_innovations=tracker, comp_innovations=InnovationTracker(_next_node_id=0), rng=rng)
         self._speciate_only(state)
@@ -381,7 +406,10 @@ class HierarchicalLoop:
     def assess_composition(self, comp: CompositionGenome, spec: CompTaskSpec, state: HierarchicalState, *, train: bool) -> AssessedComposition:
         """Public assessment seam: the orchestrator's strategies verify champions through it
         (fresh assembly against CURRENT champions/library) before threshold checks and admission."""
-        return self._assess(comp, spec, state, train=train)
+        result = self._assess(comp, spec, state, train=train)
+        self.work_evaluations += 1
+        self.work_optimizer_steps += int(result.metrics.get("training_optimizer_steps", 0))
+        return result
 
     def _assess(self, comp: CompositionGenome, spec: CompTaskSpec, state: HierarchicalState, *, train: bool) -> AssessedComposition:
         return assess_composition_pure(
@@ -399,13 +427,24 @@ class HierarchicalLoop:
         )
 
     def _assess_all(self, comps: list[CompositionGenome], spec: CompTaskSpec, state: HierarchicalState, *, train: bool) -> list[AssessedComposition]:
-        """Assess a batch of candidates, order-preserving. Prefer the shared process pool (true
+        """
+        Count evaluations and candidate gradient updates across serial or pooled work.
+        """
+        assessed = self._assess_batch(comps, spec, state, train=train)
+        self.work_evaluations += len(assessed)
+        self.work_optimizer_steps += sum(int(item.metrics.get("training_optimizer_steps", 0)) for item in assessed)
+        return assessed
+
+    def _assess_batch(self, comps: list[CompositionGenome], spec: CompTaskSpec, state: HierarchicalState, *, train: bool) -> list[AssessedComposition]:
+        """
+        Assess a batch of candidates, order-preserving. Prefer the shared process pool (true
         multi-core, same workers as the direct path) when present; else the sequential list.
 
         Results are identical to the serial loop: candidates share no trainable state, assessment
         consumes no rng (a throwaway rng in workers is safe), and floored candidates (assembly errors)
         are produced INSIDE the pure assessor. Pooled results carry trained glue and live-module
-        writebacks as plain genes; no torch storage crosses the process boundary."""
+        writebacks as plain genes; no torch storage crosses the process boundary.
+        """
         pool = get_shared_pool()
         if pool is not None and len(comps) > 1:
             # The encoded task can itself contain large torch tensors. Spill it once and let each
@@ -427,7 +466,7 @@ class HierarchicalLoop:
                 deadline=self.evolver.deadline,
             )
             chunksize = max(1, len(comps) // (4 * (getattr(pool, "_processes", 12) or 12)))
-            return pool.map(worker, comps, chunksize=chunksize)
+            return map_pool(pool, worker, comps, chunksize=chunksize)
         return [self._assess(comp, spec, state, train=train) for comp in comps]
 
     # attribution and writeback
@@ -435,7 +474,7 @@ class HierarchicalLoop:
     def _attribute(self, assessed: list[AssessedComposition], state: HierarchicalState) -> None:
         per_ref: dict[str, list[float]] = {}
         for item in assessed:
-            if item.fitness <= FLOOR_FITNESS:
+            if not evaluation_valid(item.metrics):
                 continue
             for ref in set(item.comp.refs()):
                 per_ref.setdefault(ref, []).append(item.fitness)
@@ -473,8 +512,8 @@ class HierarchicalLoop:
         live-module weights back, so one bad gradient run cannot shred a shared module."""
         if self.writeback_mode != "champion":
             return
-        best = max(assessed, key=lambda item: item.fitness)
-        if best.fitness <= FLOOR_FITNESS:
+        best = max(assessed, key=fitness_order)
+        if not evaluation_valid(best.metrics):
             return
         if best.live_writebacks is not None:
             for ref, updated in best.live_writebacks.items():
@@ -622,8 +661,14 @@ class HierarchicalLoop:
             self._speciate_only(state)
         return absorbed
 
-    def _reproduce_comps(self, assessed: list[AssessedComposition], spec: CompTaskSpec, state: HierarchicalState) -> list[AssessedComposition]:
-        ordered = sorted(assessed, key=lambda item: item.fitness, reverse=True)
+    def prepare_compositions(
+        self, assessed: list[AssessedComposition], state: HierarchicalState
+    ) -> tuple[list[AssessedComposition], list[CompositionGenome], list[AssessedComposition], list[CompositionGenome]]:
+        """
+        Select and breed the usual generation before bounded assessment batches.
+        """
+        assessed = [item for item in assessed if evaluation_valid(item.metrics)] or assessed
+        ordered = sorted(assessed, key=fitness_order, reverse=True)
         # Elites keep their genes but are RE-EVALUATED (no gradient, no drift): their live refs
         # resolve against modules that moved since last generation, so cached fitness goes stale.
         # Repair dead live refs FIRST: module species die during advance_modules, and an elite
@@ -645,6 +690,7 @@ class HierarchicalLoop:
                 glue_rank=self.glue_rank,
                 glue_rank_threshold=self.glue_rank_threshold,
                 glue_storage=self.glue_storage,
+                allow_glue=self.allow_composition_glue,
             )
             for k in range(n_offspring):
                 child: CompositionGenome | None = None
@@ -668,6 +714,10 @@ class HierarchicalLoop:
         if self.topology_tabu is not None and not children and n_offspring > 0:
             state.topology_exhausted = True
             self.topology_tabu.exhausted = True
+        return elite_items, elites, carried, children
+
+    def _reproduce_comps(self, assessed: list[AssessedComposition], spec: CompTaskSpec, state: HierarchicalState) -> list[AssessedComposition]:
+        elite_items, elites, carried, children = self.prepare_compositions(assessed, state)
         assessed_elites = elite_items if self.topology_tabu is not None else self._assess_all(elites, spec, state, train=False)
         assessed_children = self._assess_all(children, spec, state, train=True)
         if self.topology_tabu is not None:
@@ -719,7 +769,7 @@ class HierarchicalLoop:
             self.topology_tabu.commit()
         self._attribute(assessed, state)
         self._module_writeback(assessed, state)
-        best = max(assessed, key=lambda item: item.fitness)
+        best = max(assessed, key=fitness_order)
         self._restore_champion_net(best, spec, state)
 
         for generation in range(budget):
@@ -732,9 +782,9 @@ class HierarchicalLoop:
                 break
             self._attribute(assessed, state)
             self._module_writeback(assessed, state)
-            generation_best = max(assessed, key=lambda item: item.fitness)
+            generation_best = max(assessed, key=fitness_order)
             self._restore_champion_net(generation_best, spec, state)
-            if generation_best.fitness > best.fitness:
+            if fitness_order(generation_best) > fitness_order(best):
                 best = generation_best
             if on_generation is not None:
                 mean = sum(item.fitness for item in assessed) / len(assessed)

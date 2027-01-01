@@ -312,7 +312,7 @@ def test_field_report_decodes_payload_and_evaluates_query_without_training(tmp_p
 
     metrics = strategy.evaluate_report(genome, task, contract.to_dict())
 
-    assert set(metrics) == {"query_accuracy", "query_loss", "query_sites"}
+    assert {"query_accuracy", "query_loss", "query_sites", "query_quality", "query_quality_defined"} <= set(metrics)
     assert metrics["query_loss"] >= 0.0
     assert metrics["query_sites"] == 9.0
 

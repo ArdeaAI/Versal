@@ -1,7 +1,9 @@
-"""Human-facing Rich output for orchestrated runs.
+"""
+Human-facing Rich output for orchestrated runs.
 
 JSON remains the exhaustive diagnostic record. This module renders the smaller operational story:
-what the system tried, what each completed stage established, and the two literal accuracy rails.
+the current activity, completed task results, and the two literal accuracy rails. Individual stage
+history is available through verbose output.
 """
 
 from collections import Counter
@@ -14,7 +16,8 @@ from rich.table import Table
 from rich.text import Text
 from rich.tree import Tree
 
-from versal.utils.status import BOARD
+from versal.quality_reporting import quality_evidence
+from versal.utils.status import BOARD, activity_text
 
 STAGES: dict[str, tuple[str, str]] = {
     "load_task": ("Load task", "stream the selected Parquet row into the one-task resident slot"),
@@ -23,6 +26,7 @@ STAGES: dict[str, tuple[str, str]] = {
     "routed": ("Route experts", "combine frozen experts and distill an executable pathway"),
     "grammar": ("Apply grammar", "synthesize from independently recurring structures"),
     "field": ("Evolve spatial field", "grow and train a compact network shared across spatial sites"),
+    "spatial": ("Evolve spatial graph", "grow neuron circuits, their placements, and their connection rules"),
     "direct": ("Evolve dense network", "grow and train a task-specific flattened topology"),
     "composition": ("Compose modules", "wire reusable modules with trainable glue"),
     "cross_validation": ("Validate support folds", "test whether a fresh fit predicts omitted support examples"),
@@ -77,10 +81,13 @@ def _accuracy_with_counts(value: float | None, status: str, style: str, metrics:
 
 
 class RuntimeDisplay:
-    """Rich renderer used by the trial and orchestrator."""
+    """
+    Rich renderer used by the trial and orchestrator.
+    """
 
-    def __init__(self, console: Console) -> None:
+    def __init__(self, console: Console, *, verbose: bool = False) -> None:
         self.console = console
+        self.verbose = verbose
         self._active_stage: str | None = None
         self._provisional_support: float | None = None
 
@@ -103,19 +110,20 @@ class RuntimeDisplay:
         self._active_stage = None
         self._provisional_support = None
         BOARD.task(cursor, total, rung, name)
-        self.console.print(Rule(Text(f"Task {cursor}/{total} · rung {rung} · {name}", style="bold cyan"), style="cyan"))
+        if self.verbose:
+            self.console.print(Rule(Text(f"Task {cursor}/{total} · rung {rung} · {name}", style="bold cyan"), style="cyan"))
 
-    def stage_started(self, stage: str, *, detail: str = "") -> None:
+    def stage_started(self, stage: str, *, detail: str = "", phase: str | None = None, shared_generation: int | None = None) -> None:
         label, concept = STAGES.get(stage, (stage.replace("_", " ").title(), detail))
         self._active_stage = label
-        BOARD.stage(label, detail or concept)
+        BOARD.stage(label, detail or concept, phase=phase, shared_generation=shared_generation)
 
     def generation(self, strategy: str, generation: int, best_fitness: float, support_accuracy: float, mean_fitness: float, *, depth: int = 0) -> None:
         label = STAGES.get(strategy, (strategy, ""))[0]
         self._active_stage = label
         if depth == 0:
             self._provisional_support = support_accuracy if self._provisional_support is None else max(self._provisional_support, support_accuracy)
-        BOARD.generation(label, generation, best_fitness, support_accuracy, mean_fitness)
+        BOARD.generation(label, generation, best_fitness, support_accuracy, mean_fitness, depth=depth)
 
     def stage_result(
         self,
@@ -131,27 +139,17 @@ class RuntimeDisplay:
         self._active_stage = label
         if support_accuracy is not None and depth == 0:
             self._provisional_support = support_accuracy if self._provisional_support is None else max(self._provisional_support, support_accuracy)
-        style, symbol = {
-            "accepted": ("green", "✓"),
-            "hit": ("green", "✓"),
-            "saved": ("green", "✓"),
-            "continue": ("yellow", "→"),
-            "miss": ("dim", "·"),
-            "skipped": ("dim", "·"),
-            "failed": ("red", "×"),
-            "unavailable": ("yellow", "!"),
-        }.get(outcome, ("cyan", "•"))
-        row = Table.grid(padding=(0, 1))
-        row.add_column(width=2 + depth * 2)
-        row.add_column(min_width=17, style="bold")
-        row.add_column(ratio=1)
-        row.add_column(justify="right", style="dim")
+        symbol = {"accepted": "✓", "hit": "✓", "saved": "✓", "continue": "→", "miss": "·", "skipped": "·", "failed": "×", "unavailable": "!"}.get(outcome, "•")
         prefix = f"{'  ' * depth}{symbol}"
         score_label = "support" if depth == 0 else "subtask support"
         score = f" · {score_label} {support_accuracy:.4f}" if support_accuracy is not None else ""
-        timing = _duration(seconds) if seconds is not None else ""
-        row.add_row(Text(prefix, style=style), Text(label, style=style), Text(f"{detail or concept}{score}"), timing)
-        self.console.print(row)
+        timing = f" · {_duration(seconds)}" if seconds is not None else ""
+        row = activity_text(f"{prefix} {label} · {detail or concept}{score}{timing}")
+        BOARD.message(label, row, support_accuracy=support_accuracy, depth=depth)
+        if self.verbose:
+            row.no_wrap = False
+            row.overflow = "fold"
+            self.console.print(row)
 
     def query_result(self, value: float | None, status: str, *, seconds: float | None = None, depth: int = 0) -> None:
         if value is not None:
@@ -179,7 +177,7 @@ class RuntimeDisplay:
         elif failure_stage == "time_budget":
             reason = "task deadline reached"
         elif failure_stage == "shutdown_requested":
-            reason = "Escape requested a graceful stop"
+            reason = "a graceful stop was requested"
         elif failure_stage == "parent_re_evolve":
             reason = "subtasks solved, but the recomposed parent stayed below threshold"
         elif isinstance(failure_stage, str) and failure_stage.startswith("subtask:"):
@@ -188,6 +186,11 @@ class RuntimeDisplay:
             reason = "no strategy produced an executable champion"
         elif getattr(attempt, "validation_status", None) in {"failed", "inconclusive"}:
             reason = f"best executable champion did not clear support-fold validation ({attempt.validation_status})"
+        elif getattr(attempt, "acceptance_reason", None) == "distillation_failed" or (
+            getattr(attempt, "report_strategy", None) == "routed"
+            and (getattr(attempt, "strategy_metrics", None) or {}).get("distilled_score", 1.0) < (getattr(attempt, "strategy_metrics", None) or {}).get("router_score", 0.0)
+        ):
+            reason = "no accepted reusable solution — router distillation failed"
         else:
             reason = "best executable champion remained below the acceptance threshold"
 
@@ -196,32 +199,63 @@ class RuntimeDisplay:
         grid.add_column(ratio=1)
         outcome_style = "bold green" if solved else "bold red"
         grid.add_row("Outcome", Text(f"{outcome} — {reason}", style=outcome_style))
+        strategy_metrics = getattr(attempt, "strategy_metrics", None) or {}
+        if not solved and "router_score" in strategy_metrics and "distilled_score" in strategy_metrics:
+            threshold = getattr(attempt, "acceptance_threshold", None)
+            required = f" · requires {threshold:.4f}" if threshold is not None else ""
+            grid.add_row("Live router support", f"{strategy_metrics['router_score']:.4f}")
+            grid.add_row("Distilled candidate support", f"{strategy_metrics['distilled_score']:.4f}{required}")
+        task_metrics = getattr(attempt, "task_metrics", None) or {}
+        for split, label, color in (("support", "SUPPORT QUALITY", "bright_cyan"), ("query", "HELD-OUT QUALITY", "bright_magenta")):
+            if split not in (getattr(attempt, "quality", None) or {}) and f"{split}_quality" not in task_metrics:
+                continue
+            evidence = (getattr(attempt, "quality", None) or {}).get(split) or quality_evidence(task_metrics, split)
+            if evidence["value"] is not None:
+                detail = Text(f"{evidence['value']:.4f}", style="bold yellow")
+                detail.append(f" · {evidence['name']} · {evidence['status'].replace('_', ' ')}", style=color)
+                if evidence.get("baseline") is not None:
+                    detail.append(f" · baseline {evidence['baseline']:.4f} · gain {evidence['gain_over_baseline']:+.4f}", style=color)
+                if evidence.get("observed_classes") is not None:
+                    detail.append(f" · {int(evidence['observed_classes'])}/{int(evidence['declared_classes'])} support labels", style=color)
+            else:
+                detail = Text(f"N/A · {evidence['status'].replace('_', ' ')}", style=color)
+            grid.add_row(Text(label, style=f"bold {color}"), detail)
+        if getattr(attempt, "acceptance_scope", None) == "observed_labels":
+            grid.add_row("Acceptance scope", f"observed support labels {getattr(attempt, 'observed_labels', [])}")
+        has_quality = bool(getattr(attempt, "quality", None)) or "support_quality" in task_metrics or "query_quality" in task_metrics
+        support_style = "dim" if has_quality else "bold bright_cyan"
+        query_style = "dim" if has_quality else "bold bright_magenta"
         grid.add_row(
-            Text("BEST REPORTABLE SUPPORT ACCURACY", style="bold bright_cyan"),
+            Text("SELECTED SUPPORT ACCURACY" if solved else "BEST REPORTABLE SUPPORT ACCURACY", style=support_style),
             _accuracy_with_counts(
                 getattr(attempt, "support_accuracy", None),
                 getattr(attempt, "support_status", "legacy_missing"),
-                "bold bright_cyan",
+                support_style,
                 getattr(attempt, "task_metrics", None) or {},
                 "support",
             ),
         )
         grid.add_row(
-            Text("HELD-OUT QUERY ACCURACY", style="bold bright_magenta"),
+            Text("HELD-OUT QUERY ACCURACY", style=query_style),
             _accuracy_with_counts(
                 getattr(attempt, "query_accuracy", None),
                 getattr(attempt, "query_status", "legacy_missing"),
-                "bold bright_magenta",
+                query_style,
                 getattr(attempt, "task_metrics", None) or {},
                 "query",
             ),
         )
         validation_status = getattr(attempt, "validation_status", "not_run")
-        if validation_status != "not_run":
+        if validation_status == "exhaustive":
+            grid.add_row("Validation", "complete Boolean input domain verified")
+        elif validation_status != "not_run":
             validation_metrics = getattr(attempt, "validation_metrics", None) or {}
             passed = int(validation_metrics.get("cv_folds_passed", 0.0))
             completed = int(validation_metrics.get("cv_folds_completed", 0.0))
-            grid.add_row("Selected-path support folds", f"{validation_status} · {passed}/{completed} folds passed")
+            if validation_metrics.get("validation_policy_version", 0) >= 2:
+                grid.add_row("Selected-path support folds", f"{validation_status} · {completed} folds · pooled quality {validation_metrics.get('cv_quality', 0):.4f}")
+            else:
+                grid.add_row("Selected-path support folds", f"{validation_status} · {passed}/{completed} folds passed")
         diagnostic = getattr(attempt, "diagnostic_observation", None) or {}
         if diagnostic and getattr(attempt, "support_accuracy", None) is None:
             diagnostic_label = "subtask" if diagnostic.get("executable") else "router"
@@ -234,7 +268,15 @@ class RuntimeDisplay:
             grid.add_row("Selected path", "none — no executable parent champion")
             grid.add_row("Stopped during", "task deadline" if strategy == "time_budget" else "graceful shutdown")
         else:
-            grid.add_row("Selected path", f"{STAGES.get(strategy, (strategy, ''))[0]} · {getattr(attempt, 'generations', 0)} generations")
+            work = getattr(attempt, "strategy_work", None)
+            label = STAGES.get(strategy, (strategy, ""))[0]
+            grid.add_row("Selected path", label if work else f"{label} · {getattr(attempt, 'generations', 0)} generations")
+            if work:
+                grid.add_row("Shared generations", f"{getattr(attempt, 'generations', 0)} total · {getattr(attempt, 'refine_generations', 0)} refinement")
+                grid.add_row(
+                    "Strategy work",
+                    " · ".join(f"{name}: {int(row.get('generations', 0))} generations / {int(row.get('preparation_steps', 0))} preparation" for name, row in work.items()),
+                )
         report_strategy = getattr(attempt, "report_strategy", None)
         if report_strategy is not None:
             report_label = STAGES.get(report_strategy, (str(report_strategy).replace("_", " ").title(), ""))[0]
@@ -256,6 +298,11 @@ class RuntimeDisplay:
             else:
                 persistence = "nothing retained — no candidate cleared retention policy"
         grid.add_row("Persistence", f"{persistence} · library size {library_size}")
+        if getattr(attempt, "phase", None):
+            grid.add_row("Search phase", attempt.phase)
+        complexity = (getattr(attempt, "size_metrics", None) or {}).get("champion_expanded_complexity")
+        if complexity is not None:
+            grid.add_row("Expanded complexity", str(int(complexity)))
         strategy_metrics = getattr(attempt, "strategy_metrics", None) or {}
         expired = int(strategy_metrics.get("router_vertices_expired", 0.0))
         revived = int(strategy_metrics.get("router_vertices_revived", 0.0))
@@ -271,10 +318,20 @@ class RuntimeDisplay:
             grid.add_row("Overmind upkeep", " · ".join(details))
 
         timing = Tree(Text(f"Timing · {_duration(task_seconds)} total", style="bold"), guide_style="dim")
+        lifecycle = getattr(attempt, "lifecycle_seconds", None) or {}
+        for phase, seconds in lifecycle.items():
+            timing.add(f"{phase.replace('_', ' ').title()}: {_duration(float(seconds))}")
+        stages = timing.add("Strategy detail (included above)") if lifecycle else timing
         for stage, seconds in (getattr(attempt, "stage_seconds", None) or {}).items():
             label = STAGES.get(stage, (stage.replace("_", " ").title(), ""))[0]
             inclusive = " (includes recursive work)" if stage in {"decompose", "decompose_first"} else ""
-            timing.add(f"{label}: {_duration(float(seconds))}{inclusive}")
+            state = (getattr(attempt, "strategy_status", None) or {}).get(stage, {})
+            if state.get("status") in {"skipped", "not_reached"}:
+                stages.add(f"{label}: {state['status'].replace('_', ' ')} — {state.get('reason', '')}")
+                continue
+            if state.get("status") == "preparing":
+                inclusive += " (preparation; no generation completed)"
+            stages.add(f"{label}: {_duration(float(seconds))}{inclusive}")
         body = Group(grid, Text(), timing)
         border = "green" if solved else "red"
         self.console.print(Panel(body, title=f"Task {cursor}/{total} · rung {rung} · {name}", border_style=border, padding=(1, 2)))
@@ -295,8 +352,9 @@ class RuntimeDisplay:
         table.add_row("Outcomes", " · ".join(f"{name} {count}" for name, count in sorted(outcomes.items())) or "none")
         table.add_row("Elapsed", _duration(seconds))
         table.add_row("Library size", str(library_size))
-        stopped = status == "stopped"
-        self.console.print(Panel(table, title="Run stopped gracefully" if stopped else "Run complete", border_style="yellow" if stopped else "green"))
+        stopped = status in {"stopped", "time_limit"}
+        title = "Run time limit reached" if status == "time_limit" else "Run stopped gracefully" if stopped else "Run complete"
+        self.console.print(Panel(table, title=title, border_style="yellow" if stopped else "green"))
 
 
 class NullRuntimeDisplay:

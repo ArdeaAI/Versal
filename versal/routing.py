@@ -5,11 +5,14 @@ admissible only after their dominant pathway distills to a verified ``Compositio
 state alone remains report-only unless distillation is disabled explicitly.
 """
 
+import copy
+import hashlib
 import json
 import math
 import os
 import re
 import shutil
+import tempfile
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -161,7 +164,7 @@ class RouterVertex:
 
 def build_vertex(entry: LibraryEntry, library: ModuleLibrary, *, max_inline_depth: int = DEFAULT_MAX_INLINE_DEPTH) -> RouterVertex | None:
     """Decode an entry into a frozen expert, returning ``None`` when it is incompatible."""
-    if _is_temporal_signature(entry.io["inputs"][0].get("signature", "")):
+    if entry.payload.get("representation") != "spatial" and _is_temporal_signature(entry.io["inputs"][0].get("signature", "")):
         return None
     in_width, out_width = _entry_widths(entry)
     try:
@@ -241,6 +244,7 @@ class RoutedNet(nn.Module):
         self.edge_dim = edge_dim
         self.lazy_residency = lazy_residency
         self.shard_loader: Any | None = None
+        self._report_directory: tempfile.TemporaryDirectory[str] | None = None
         self.expert_loader: Any | None = None
         self.vertex_in_adapters = nn.ModuleDict()
         self.vertex_out_adapters = nn.ModuleDict()
@@ -264,6 +268,7 @@ class RoutedNet(nn.Module):
         self.output_head_widths: dict[str, int] = {}
         self.last_aux_loss: torch.Tensor = torch.zeros(())
         self.last_gate_stats: dict[str, float] = {}
+        self.last_vertex_names: list[str] = []
         self.last_selections: list[torch.Tensor] = []  # per step: [batch, k] selected vertex positions
         self.last_probs: list[torch.Tensor] = []  # per step: [batch, k] gate probs (each row sums to 1)
         self.last_trace: torch.Tensor | None = None  # [batch, steps_run, out_width] when collected
@@ -330,7 +335,7 @@ class RoutedNet(nn.Module):
             entry = library.load(key)
             if entry.entry_type == COMPOSITION and not include_compositions:
                 continue
-            if exclude_temporal and _is_temporal_signature(entry.io["inputs"][0].get("signature", "")):
+            if exclude_temporal and entry.payload.get("representation") != "spatial" and _is_temporal_signature(entry.io["inputs"][0].get("signature", "")):
                 continue
             vertex = build_vertex(entry, library, max_inline_depth=max_inline_depth)
             if vertex is None:
@@ -406,6 +411,7 @@ class RoutedNet(nn.Module):
         halt_weights: list[torch.Tensor] = []
         survival = torch.ones(x.shape[0], 1, dtype=x.dtype)
         live_names = [name for name in self._vertex_order if name not in self._retired]
+        self.last_vertex_names = list(live_names)
         previous_selection: torch.Tensor | None = None
         for step in range(self.max_steps):
             if live_names:
@@ -511,7 +517,9 @@ class RoutedTaskView(nn.Module):
 
 @dataclass(frozen=True)
 class RoutedSolution:
-    """A RECORD of a routed win, not an executable payload: the state lives in the persisted router."""
+    """
+    A routed candidate with an optional frozen executable snapshot for held-out reporting.
+    """
 
     router_version: int
     input_key: str
@@ -521,6 +529,67 @@ class RoutedSolution:
     trained_metric: float
     steps_used: int
     expert_usage: dict[str, float] = field(default_factory=dict)
+    snapshot: Any = field(default=None, repr=False, compare=False)
+    identity: str | None = None
+
+
+def frozen_router(net: RoutedNet) -> RoutedNet:
+    """
+    Copy trained parameters and freeze lazy shards for later held-out reporting.
+    """
+    memo: dict[int, Any] = {}
+    visited: set[int] = set()
+
+    def detach(value: Any) -> None:
+        if id(value) in visited:
+            return
+        visited.add(id(value))
+        if isinstance(value, torch.Tensor) and not isinstance(value, nn.Parameter):
+            memo[id(value)] = value.detach().clone()
+        elif isinstance(value, dict):
+            for item in value.values():
+                detach(item)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                detach(item)
+        elif isinstance(value, nn.Module):
+            detach(value.__dict__)
+
+    detach(net)
+    owner = getattr(net.shard_loader, "__self__", None)
+    if owner is not None:
+        # Expert payloads are immutable library entries; copying the whole library cache would
+        # duplicate unrelated populations. The mutable routing service itself is copied.
+        memo[id(owner.library)] = owner.library
+    snapshot = copy.deepcopy(net, memo)
+    copied_owner = getattr(snapshot.shard_loader, "__self__", None)
+    if copied_owner is not None:
+        if copied_owner.persist_dir is not None and copied_owner.persist_dir.exists():
+            directory = tempfile.TemporaryDirectory(prefix="versal-router-report-")
+            destination = Path(directory.name)
+            for source in copied_owner.persist_dir.rglob("*.pt"):
+                target = destination / source.relative_to(copied_owner.persist_dir)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.link(source, target)  # live saves atomically replace shards, preserving this inode
+                except OSError:
+                    shutil.copy2(source, target)
+            copied_owner.persist_dir = destination
+            snapshot._report_directory = directory
+        loader = snapshot.shard_loader
+        assert loader is not None
+        random_state = torch.get_rng_state().numpy().tobytes()
+
+        def load_frozen(kind: str, key: str) -> None:
+            seed = int.from_bytes(hashlib.sha256(random_state + f"{kind}:{key}".encode()).digest()[:8], "big")
+            with torch.random.fork_rng(devices=[]):
+                # Lazy adapters initialize on CPU. Global manual_seed would also reset
+                # CUDA/MPS streams during held-out reporting, outside this CPU RNG guard.
+                torch.random.default_generator.manual_seed(seed)
+                loader(kind, key)
+
+        snapshot.shard_loader = load_frozen
+    return snapshot
 
 
 def mean_firing_step(step_masses: list[float]) -> float | None:
@@ -569,6 +638,7 @@ class RouterService:
         route_patience_tasks: int = 24,
         route_activity_floor: float = 0.01,
         route_traffic_decay: float = 0.95,
+        sync_on_load: bool = True,
     ) -> None:
         self.library = library
         self.persist_dir = persist_dir
@@ -614,9 +684,9 @@ class RouterService:
         self.net.shard_loader = self._load_shard
         self.net.expert_loader = self._load_expert
         if persist_dir is not None and (persist_dir / "router_meta.json").exists():
-            self._load(persist_dir)
+            self._load(persist_dir, sync=sync_on_load)
 
-    def sync(self, *, include_compositions: bool = True, exclude_temporal: bool = True) -> int:
+    def sync(self, *, include_compositions: bool = True, exclude_temporal: bool = True, render: bool = True) -> int:
         revived = 0
         for key, record in list(self.evicted.items()):
             summary = self.library.summary(key)
@@ -638,7 +708,8 @@ class RouterService:
         for name in self.net._vertex_order:
             self.route_life.setdefault(name, self.route_patience_tasks)
         self.last_lifecycle_metrics = {"router_vertices_revived": float(revived)} if revived else {}
-        self.render_overmind()  # the internal signature guard catches additions, revival, and retirement
+        if render:
+            self.render_overmind()  # the signature guard catches additions, revival, and retirement
         return added
 
     def note_pending_embedding(self, fingerprint: str, embedding: torch.Tensor) -> None:
@@ -652,7 +723,7 @@ class RouterService:
         net = self.net
         if not net.last_selections:
             return dict(self.last_lifecycle_metrics)
-        live_names = [name for name in net._vertex_order if name not in net._retired]
+        live_names = list(net.last_vertex_names)
         if not live_names:
             return dict(self.last_lifecycle_metrics)
         expired_edges = 0
@@ -803,7 +874,8 @@ class RouterService:
         return [name for _value, name in sorted(zip(projection, names), key=lambda pair: pair[0])]
 
     def render_overmind(self) -> None:
-        """Draw historical and current-only eight-column overmind portraits.
+        """
+        Draw historical and current-only eight-column overmind portraits.
 
         Route-evicted experts remain in the full image as retired historical cards while the
         pruned companion omits them. Refreshed on structural, adapter, or observed-traffic
@@ -811,6 +883,13 @@ class RouterService:
         """
         if self.image_dir is None:
             return
+        from versal.rendering_solutions import collect_solution_paths
+
+        try:
+            solution_paths = collect_solution_paths(self.library)
+        except Exception as error:
+            logger.debug("overmind solution evidence unavailable: %s", error)
+            solution_paths = ()
         current_keys = {self.net._vertices[name].original_key for name in self.net._vertex_order}
         vertices = tuple((self.net._vertices[name].original_key, name in self.net._retired) for name in self.net._vertex_order) + tuple(
             (key, True) for key in sorted(self.evicted) if key not in current_keys
@@ -822,14 +901,15 @@ class RouterService:
             tuple(sorted((name, round(value, 12)) for name, value in self.usage_totals.items())),
             tuple(sorted((name, tuple(round(value, 12) for value in values)) for name, values in self.step_usage_totals.items())),
             tuple(sorted((source, tuple(sorted((target, round(value, 12)) for target, value in row.items()))) for source, row in self.transition_totals.items())),
+            solution_paths,
         )
-        if not vertices:
+        if not vertices and not solution_paths:
             self._rendered_signature = signature
             return
         if signature == self._rendered_signature:
             return
         try:
-            from versal.rendering import OvermindVertex, OvermindView, render_overmind, submit_render
+            from versal.rendering import OvermindVertex, OvermindView, overmind_vertex_label, render_overmind, submit_render
 
             embedding_ordered = self._embedding_order()
             rank = {name: index for index, name in enumerate(embedding_ordered)}
@@ -857,7 +937,7 @@ class RouterService:
                 vertices.append(
                     OvermindVertex(
                         key=vertex.original_key,
-                        label=f"{vertex.original_key}  ({share:.0%})" + ("  stone" if stone else "") + ("  retired" if retired else ""),
+                        label=overmind_vertex_label(vertex.original_key, usage=share, stepping_stone=stone, retired=retired),
                         retired=retired,
                         usage=share,
                         entry_share=entry_raw.get(name, 0.0) / entry_peak,
@@ -875,13 +955,17 @@ class RouterService:
                 summary = self.library.summary(key)
                 if summary is None:
                     continue
-                retired_label = "retired" if summary.get("retired", False) else "route evicted"
+                try:
+                    stone = bool(self.library.load(key).provenance.get("stepping_stone", False))
+                except KeyError:
+                    stone = False
                 vertices.append(
                     OvermindVertex(
                         key=key,
-                        label=f"{key}  {retired_label}",
+                        label=overmind_vertex_label(key, stepping_stone=stone, retired=bool(summary.get("retired", False)), route_evicted=True),
                         retired=True,
                         embedding_rank=len(rank) + offset,
+                        stepping_stone=stone,
                     )
                 )
             view = OvermindView(
@@ -893,6 +977,7 @@ class RouterService:
                 max_steps=self.net.max_steps,
                 pathways=self._pathways(ordered_names),
                 traffic_observed=bool(self.step_usage_totals or self.transition_totals),
+                solution_paths=solution_paths,
             )
             # The view is a full snapshot; only the matplotlib draw rides the shared render thread.
             submit_render(render_overmind, self.image_dir / "overmind.png", view, library=self.library, max_inline_depth=self.max_inline_depth)
@@ -990,12 +1075,26 @@ class RouterService:
     def _load_expert(self, key: str) -> None:
         vertex = self.net._vertices[key]
         entry = self.library.load(vertex.original_key)
-        loaded = build_vertex(entry, self.library, max_inline_depth=self.max_inline_depth)
+        # Reconstructing frozen weights must not move a task's training random stream.
+        with torch.random.fork_rng(devices=[]):
+            loaded = build_vertex(entry, self.library, max_inline_depth=self.max_inline_depth)
         if loaded is None or (loaded.in_width, loaded.out_width) != (vertex.in_width, vertex.out_width):
             raise KeyError(f"library expert {vertex.original_key!r} no longer matches its router descriptor")
         vertex.module = loaded.module
 
     def _load_shard(self, kind: str, key: str) -> None:
+        """
+        Rehydrate saved weights without consuming random initialization draws.
+        """
+        folder = {"vertex": "vertices", "input": "inputs", "output": "outputs"}.get(kind, kind)
+        path = self.persist_dir / "shards" / folder / f"{key}.pt" if self.persist_dir is not None else None
+        if path is not None and path.is_file():
+            with torch.random.fork_rng(devices=[]):
+                self._materialize_shard(kind, key)
+        else:
+            self._materialize_shard(kind, key)
+
+    def _materialize_shard(self, kind: str, key: str) -> None:
         if kind == "vertex":
             vertex = self.net._vertices[key]
             input_adapter = _bottleneck_linear(self.net.d_model, vertex.in_width, self.net.adapter_rank)
@@ -1025,7 +1124,7 @@ class RouterService:
             return
         raise KeyError(f"unknown router shard kind {kind!r}")
 
-    def _load(self, directory: Path) -> None:
+    def _load(self, directory: Path, *, sync: bool = True) -> None:
         meta = json.loads((directory / "router_meta.json").read_text())
         expected = {
             "d_model": self.net.d_model,
@@ -1099,7 +1198,8 @@ class RouterService:
         for name in known:
             self.route_life.setdefault(name, self.route_patience_tasks)
         self.evicted = {str(key): {str(name): int(value) for name, value in record.items()} for key, record in (meta.get("evicted") or {}).items()}
-        self.sync()  # append admissions and revive entries with newer external-use evidence
+        if sync:
+            self.sync()  # append admissions and revive entries with newer external-use evidence
 
 
 @dataclass
@@ -1141,12 +1241,13 @@ class RoutedStrategy:
     route_patience_tasks: int = 24
     route_activity_floor: float = 0.01
     route_traffic_decay: float = 0.95
+    render: bool = True
     name: str = "routed"
     service: RouterService | None = None
     _replay: list[tuple[Any, str, str, torch.Tensor]] = field(default_factory=list)
     _last_distill_resource_metrics: dict[str, float] = field(default_factory=dict)
 
-    def _service(self, library: ModuleLibrary) -> RouterService:
+    def _service(self, library: ModuleLibrary, *, sync_on_load: bool = True) -> RouterService:
         if self.service is None:
             self.service = RouterService(
                 library,
@@ -1162,12 +1263,14 @@ class RoutedStrategy:
                 edge_bias=self.edge_bias,
                 persist_dir=(Path(self.library_dir) / "router") if self.persist else None,
                 persist_strict=self.persist_strict,
-                image_dir=Path(self.library_dir) / "images",  # overmind.png lands beside the entry renders
+                # The runtime may supply an isolated library despite a default config path.
+                image_dir=(library.root / "images") if self.render else None,
                 lazy_residency=self.lazy_residency,
                 lifecycle_enabled=self.lifecycle_enabled,
                 route_patience_tasks=self.route_patience_tasks,
                 route_activity_floor=self.route_activity_floor,
                 route_traffic_decay=self.route_traffic_decay,
+                sync_on_load=sync_on_load,
             )
         return self.service
 
@@ -1186,6 +1289,13 @@ class RoutedStrategy:
         steps_used: int,
         metrics: dict[str, float],
     ) -> RoutedSolution:
+        digest = hashlib.sha256()
+        digest.update(str(service.version).encode())
+        digest.update(view.support_input.detach().cpu().contiguous().numpy().tobytes())
+        digest.update(json.dumps([view.input_key, view.head_key, view.net._vertex_order, sorted(view.net._retired)]).encode())
+        for name, tensor in sorted(view.net.state_dict().items()):
+            digest.update(name.encode())
+            digest.update(tensor.detach().cpu().contiguous().numpy().tobytes())
         return RoutedSolution(
             router_version=service.version,
             input_key=view.input_key,
@@ -1195,6 +1305,8 @@ class RoutedStrategy:
             trained_metric=float(metric),
             steps_used=steps_used,
             expert_usage=dict(view.net.last_gate_stats),
+            snapshot=frozen_router(view.net),
+            identity=f"router:{digest.hexdigest()[:20]}",
         )
 
     def evaluate_report(self, candidate: RoutedSolution, task: Task, spec: CompTaskSpec, library: ModuleLibrary) -> dict[str, float]:
@@ -1202,9 +1314,9 @@ class RoutedStrategy:
 
         from versal.evaluation import evaluate
 
-        service = self._service(library)
+        net = candidate.snapshot if candidate.snapshot is not None else self._service(library).net
         support_input, _descriptor = spec.encoded.support_input
-        view = RoutedTaskView(service.net, input_key=candidate.input_key, head_key=candidate.head_key, support_input=support_input)
+        view = RoutedTaskView(net, input_key=candidate.input_key, head_key=candidate.head_key, support_input=support_input)
         with torch.no_grad():
             return dict(evaluate(view, spec.encoded, spec.encoder))
 
@@ -1299,20 +1411,24 @@ class RoutedStrategy:
                 runtime.on_generation(self.name, steps_run // milestone, holder, float(-loss.detach()))
         return steps_run
 
-    def _replay_step(self, optimizer: torch.optim.Optimizer) -> None:
+    def _replay_step(self, optimizer: torch.optim.Optimizer, *, prepare_optimizer: Any = None) -> int:
         from versal.evaluation import support_loss
 
         encoded, input_key, head_key, support_input = self._replay[int(torch.randint(len(self._replay), (1,)))]
         net = self.service.net if self.service is not None else None
         if net is None:
-            return
+            return 0
         replay_view = RoutedTaskView(net, input_key=input_key, head_key=head_key, support_input=support_input)
         optimizer.zero_grad()
         loss = support_loss(replay_view, encoded)
         if torch.isfinite(loss):
+            if prepare_optimizer is not None:
+                prepare_optimizer()
             self._sync_optimizer_parameters(optimizer, net)
             loss.backward()
             optimizer.step()
+            return 1
+        return 0
 
     @staticmethod
     def _sync_optimizer_parameters(optimizer: torch.optim.Optimizer, net: RoutedNet) -> None:
@@ -1617,4 +1733,5 @@ def build_routed_strategy(config: dict[str, Any]) -> RoutedStrategy:
         route_patience_tasks=max(1, int(lifecycle.get("route_patience_tasks", 24))),
         route_activity_floor=max(0.0, float(lifecycle.get("activity_floor", 0.01))),
         route_traffic_decay=min(1.0, max(0.0, float(lifecycle.get("traffic_decay", 0.95)))),
+        render=bool(table.get("render", True)),
     )
